@@ -158,7 +158,9 @@ module tb_scan;
   localparam int N        = 8;     // chains c0..c7: io_in[k] in, io_out[k] out
   localparam int TM_SYNC  = 3;     // cycles for test_mode through tmsync (2 flops) + 1
   localparam int MAX_LEN  = `SCAN_MAX_LEN; // maximum discoverable chain length
-  localparam int MAX_REGS = 256;
+  // A map can have one logical group per cell (for example after PnR
+  // renaming). Classification is checked separately in phase M.
+  localparam int MAX_REGS = N * MAX_LEN;
   localparam int MAX_W    = 256;   // widest register (an ECC codeword: 72)
   localparam int ECC_DW   = 64;    // the ECC registers: XLEN data bits,
   localparam int ECC_R    = 7;     // 7 Hamming bits and an overall parity:

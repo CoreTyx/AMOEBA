@@ -96,6 +96,9 @@ image() {   # image <program>: the program, or its prebuilt .lst
 }
 [[ $HAVE_CC == 1 && ${HOLD_PREBUILT:-0} != 1 ]] || echo "NOTE: prebuilt images from hvl/pin/hold_images/" | tee -a "$OUT/SUMMARY"
 failed=0
+# pin.sh removes each run directory before starting. Keep this invocation's
+# runs separate from earlier campaigns, including stopped jobs on an NFS VM.
+run_root="$OUT/runs"
 for corner in "${CORNERS[@]}"; do
   if [[ -n $corner ]]; then
     export PIN_SDF_CORNER=$corner
@@ -104,6 +107,7 @@ for corner in "${CORNERS[@]}"; do
     unset PIN_SDF_CORNER; label="${SIM}/${DUT}"
   fi
   sfx=${corner:+_$corner}
+  export PIN_RUNS="$run_root/${corner:-untimed}"
   "$PIN" build > "$OUT/build$sfx.log" 2>&1 || { echo "FAIL build ($label): see $OUT/build$sfx.log" | tee -a "$OUT/SUMMARY"; failed=1; continue; }
   grep -E '^build: (SDF|--ignore|dropped)' "$OUT/build$sfx.log" | sed "s|$ROOT/||g; s|SDF /[^ ]*|SDF|" || true
   RUNS=$("$PIN" runs-dir)

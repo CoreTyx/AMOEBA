@@ -366,7 +366,11 @@ discover() {
         rm -f "$meta/done"
         echo "run.sh: discovery: finding the chains in the netlist (zero-delay build in $meta)"
         local excl=() f
-        for f in "${SRAMS[@]}" "${PADS[@]}" "${PDKS[@]}"; do excl+=(--exclude-model "$f"); done
+        # PDK_FIRST controls compile order, not whether a cell is a flop.
+        # It can include the standard-cell library. Only macro/pad models
+        # exclude probes; explicit standard-cell definitions take precedence.
+        for f in "${SRAMS[@]}" "${PADS[@]}"; do excl+=(--exclude-model "$f"); done
+        for f in "${CELLS[@]}"; do excl+=(--include-model "$f"); done
         python3 "$SRC_DIR/discover_cells.py" --netlist "$NETLIST" --top forte_top --dut dut \
             "${excl[@]}" -o "$meta/discover_probes.generated.svh" --index "$meta/probes.tsv" \
             | tee "$meta/discover_meta.out" || die "discovery: discover_cells.py failed"

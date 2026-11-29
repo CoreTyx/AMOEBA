@@ -4,6 +4,7 @@
 #
 #   synth/scripts/full_tb/postpnr_dft.sh [--vm-paths FILE] [--corners min,max]
 #                                        [--ignore-neg-delay] [--quick] [--from N]
+#                                        [--out NAME]
 # vm_paths: --vm-paths, else $VM_PATHS, else vm_paths.sh beside the checkout
 # (<repo>/../vm_paths.sh), else hvl/pin/vm_paths.sh.
 #
@@ -31,6 +32,51 @@
 # SUMMARY and the console print counts, verdicts and RTL register names only:
 # no cell names, model text or SDF values.  Paste SUMMARY back.
 set -uo pipefail
+usage() {
+  cat <<'EOF'
+Usage: postpnr_dft.sh [OPTIONS]
+
+Run DFT verification on the post-PnR netlist and its SDF.
+Default: the full campaign, with timing runs at both min and max.
+
+Options:
+  --vm-paths FILE       Bash file defining NETLIST, SDF and model paths.
+                       Lookup: this option, $VM_PATHS, ../vm_paths.sh beside
+                       the checkout, then hvl/pin/vm_paths.sh.
+  --corners LIST       Comma-separated SDF entries: min,typ,max.
+                       Default: min,max. Example: --corners min,typ,max
+                       These select SDF triplet entries, not PVT libraries.
+  --ignore-neg-delay   Count negative IOPATH delay messages (SDFCOM_NIOD)
+                       without failing on them. Default: fail on them.
+                       Timing-check violations still fail. Not sign-off.
+  --quick             Reduced setup check: A/M/B/C without negative controls;
+                       one phase-S workload per corner; basic_arith hold
+                       tests only. Skips the 11-job regression and IRQ test.
+  --from N            Start at stage N (1-5). Default: 1.
+                       Discovery is always checked and normally cached.
+  --out NAME          Results subdirectory name (default: timestamp).
+                       Writes results/NAME/ and results/NAME.tgz.
+                       Existing results are never overwritten.
+  -h, --help          Show this help and exit without running tests.
+
+Stages:
+  1  Preflight: check paths, models, VCS, netlist and SDF.
+  2  Discover scan chains and logical phase, or reuse cached discovery.
+  3  Zero-delay full_tb suite, then BREAK_SE/BREAK_MAP negative controls.
+  4  Per corner: timing phase S, then the 11-job full_tb regression.
+  5  Per corner: pin-bench program and interrupt hold/resume regression.
+
+Examples (from the repository root):
+  synth/scripts/full_tb/postpnr_dft.sh --vm-paths /path/to/vm_paths.sh
+  synth/scripts/full_tb/postpnr_dft.sh --quick --corners min
+  synth/scripts/full_tb/postpnr_dft.sh --from 4 --corners min,max
+  synth/scripts/full_tb/postpnr_dft.sh --quick --out full_scope_quick
+
+Results: synth/scripts/full_tb/results/<timestamp>/ and <timestamp>.tgz.
+Configure netlist, SDF and library files in vm_paths.sh. This driver does not
+accept run.sh options or +SCAN_* plusargs; use run.sh for individual tests.
+EOF
+}
 D="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 R="$(cd "$D/../../.." && pwd)"
 # vm_paths.sh: $VM_PATHS, else beside the checkout (../vm_paths.sh), else hvl/pin/.
@@ -38,7 +84,7 @@ VMP="${VM_PATHS:-}"
 if [ -z "$VMP" ]; then
   VMP="$(cd "$R/.." && pwd)/vm_paths.sh"; [ -f "$VMP" ] || VMP="$R/hvl/pin/vm_paths.sh"
 fi
-CORNERS="min,max" NIOD=0 QUICK=0 FROM=1
+CORNERS="min,max" NIOD=0 QUICK=0 FROM=1 OUT_NAME=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --vm-paths) VMP="$2"; shift ;;
@@ -46,14 +92,25 @@ while [ $# -gt 0 ]; do
     --ignore-neg-delay) NIOD=1 ;;
     --quick) QUICK=1 ;;
     --from) FROM="$2"; shift ;;
-    -h|--help) sed -n '2,/^set -uo/p' "$0" | sed '$d'; exit 0 ;;
+    --out)
+      if [ $# -lt 2 ] || [[ ! "$2" =~ ^[[:alnum:]][[:alnum:]_.-]*$ ]]; then
+        echo "postpnr_dft.sh: --out needs a subdirectory name starting with a letter or digit; use letters, digits, _, . or - (no paths)" >&2
+        exit 2
+      fi
+      OUT_NAME="$2"; shift ;;
+    -h|--help) usage; exit 0 ;;
     *) echo "postpnr_dft.sh: unknown option $1" >&2; exit 2 ;;
   esac
   shift
 done
 STAMP="$(date +%Y%m%d_%H%M%S)"
-OUT="$D/results/$STAMP"
-mkdir -p "$OUT"
+OUT_NAME="${OUT_NAME:-$STAMP}"
+OUT="$D/results/$OUT_NAME"
+mkdir -p "$D/results" || exit 1
+if [ -e "$OUT.tgz" ] || ! mkdir "$OUT"; then
+  echo "postpnr_dft.sh: cannot create fresh results at $OUT; choose another --out name" >&2
+  exit 2
+fi
 SUM="$OUT/SUMMARY"
 exec > >(tee "$OUT/console.log") 2>&1
 log() { echo "$*" | tee -a "$SUM"; }
@@ -69,8 +126,8 @@ log "postpnr_dft: $STAMP  vm_paths=$VMP  corners=${CORNERS}${NOTE}$([ $QUICK = 1
 [ -f "$R/.git/HEAD" ] || [ -f "$R/.git" ] && log "revision: $(git -C "$R" rev-parse --short HEAD 2>/dev/null)$(git -C "$R" diff --quiet 2>/dev/null || echo ' (modified)')"
 finish() {
   log "TOTAL: $pass pass, $fail fail${NOTE}"
-  ( cd "$D/results" && tar -czf "$STAMP.tgz" "$STAMP" ) 2>/dev/null
-  echo "results: $SUM  and  $D/results/$STAMP.tgz"
+  ( cd "$D/results" && tar -czf "$OUT_NAME.tgz" "$OUT_NAME" ) 2>/dev/null
+  echo "results: $SUM  and  $D/results/$OUT_NAME.tgz"
   [ "$fail" = 0 ]; exit $?
 }
 # A stage's own lines worth keeping: verdicts and counts, no paths.

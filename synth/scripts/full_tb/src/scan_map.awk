@@ -235,6 +235,12 @@ END {
     print  "// map_ph: explicit physical-Q-to-RTL correction; never inferred from QN usage."
     print  "// Without an explicit entry map_ph=0 means no extra logical correction."
     print  "function automatic void scan_map_init();"
+    # Check dimensions before assigning any generated array element.
+    printf "  if (%d > MAX_REGS) $fatal(1, \"scan map needs %d register groups; MAX_REGS=%%0d\", MAX_REGS);\n", nreg, nreg
+    for (kk = 1; kk <= 64; kk++) {
+        if (!(kk in len)) continue
+        printf "  if (%d > N || %d > MAX_LEN) $fatal(1, \"scan map chain/index exceeds N or MAX_LEN\");\n", kk, len[kk]
+    }
     printf "  n_regs = %d;\n", nreg
     for (r = 0; r < nreg; r++) {
         i = rrow[r]

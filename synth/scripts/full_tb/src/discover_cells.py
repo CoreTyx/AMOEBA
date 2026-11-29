@@ -2,7 +2,8 @@
 """Probes for scan-chain discovery: every flop in the netlist, by its physical Q.
 
     discover_cells.py --netlist N.v [--top forte_top] [--dut dut]
-                      [--exclude-model F]... -o probes.svh --index probes.tsv
+                      [--exclude-model F]... [--include-model F]...
+                      -o probes.svh --index probes.tsv
 
 Used when the netlist comes without a scandef (a post-PnR .v): tb_scan.sv built
 with +define+SCAN_DISCOVER watches these probes while it shifts a single 1 down
@@ -13,7 +14,8 @@ A probe is a leaf instance (its cell type is not a module of the netlist) with
 a connected Q or QN pin -- the same pin convention internal_hookups.py uses for
 scan cells.  Its physical Q is .Q, or ~.QN when only QN is connected.  Cell
 types defined by an --exclude-model file (the SRAM macro and pad models) are
-never probes: an SRAM's Q is a data bus, not a flop.
+not probes: an SRAM's Q is a data bus, not a flop. Explicit standard-cell
+--include-model files take precedence over exclusions when model lists overlap.
 
 probes.svh: DISC_N and the packed vector disc_q (bit i = probe i).
 probes.tsv: "<i>\t<instance path>" with the path from the top, '/'-separated as
@@ -30,6 +32,8 @@ ap.add_argument("--netlist", type=Path, required=True)
 ap.add_argument("--top", default="forte_top")
 ap.add_argument("--dut", default="dut")
 ap.add_argument("--exclude-model", type=Path, action="append", default=[])
+ap.add_argument("--include-model", type=Path, action="append", default=[],
+                help="Standard-cell model files; override matching exclusions")
 ap.add_argument("-o", "--output", type=Path, required=True)
 ap.add_argument("--index", type=Path, required=True)
 args = ap.parse_args()
@@ -77,28 +81,46 @@ def parse_netlist(text):
     return modules
 
 
-excluded = set()
-for f in args.exclude_model:
-    if f.is_file():
-        excluded.update(m.lstrip("\\") for m in re.findall(
-            r"(?m)^\s*module\s+(\\\S+|[A-Za-z_$][\w$]*)", f.read_text(errors="replace")))
+def model_modules(files):
+    names = set()
+    for f in files:
+        if f.is_file():
+            text = re.sub(r"/\*.*?\*/|//[^\n]*", " ",
+                          f.read_text(errors="replace"), flags=re.S)
+            names.update(m.lstrip("\\") for m in re.findall(
+                r"(?m)^\s*module\s+(?:automatic\s+)?(\\\S+|[A-Za-z_$][\w$]*)", text))
+    return names
 
-modules = parse_netlist(args.netlist.read_text(errors="replace"))
+
+excluded = model_modules(args.exclude_model)
+included = model_modules(args.include_model)
+overlap = excluded & included
+if overlap:
+    print(f"discover_cells: {len(overlap)} model module definitions occur in both "
+          "standard-cell and exclusion lists; standard-cell definitions take precedence")
+excluded -= included
+
+netlist_text = args.netlist.read_text(errors="replace")
+modules = parse_netlist(netlist_text)
 if args.top not in modules:
     sys.exit(f"discover_cells.py: no module {args.top} in the netlist")
 
 probes = []          # (path, sv expression)
-n_leaf = n_excluded = 0
+n_leaf = n_excluded = n_module_instances = n_connected_module_outputs = 0
+visited_modules = set()
 
 
 def walk(mod, path, ref, depth=0):
-    global n_leaf, n_excluded
+    global n_leaf, n_excluded, n_module_instances, n_connected_module_outputs
     if depth > 64:
         sys.exit("discover_cells.py: hierarchy deeper than 64 (recursive module?)")
+    visited_modules.add(mod)
     for cell_type, inst, pins in modules[mod]:
         p = path + [inst]
         r = ref + "." + sv_ident(inst)
         if cell_type in modules:
+            n_module_instances += 1
+            n_connected_module_outputs += bool(pins["Q"] or pins["QN"])
             walk(cell_type, p, r, depth + 1)
             continue
         n_leaf += 1
@@ -113,6 +135,26 @@ def walk(mod, path, ref, depth=0):
 
 walk(args.top, [], args.dut)
 if not probes:
+    # Counts only: useful on protected VM netlists without disclosing cell
+    # types, instance names, connections or library contents.
+    clean = re.sub(r"/\*.*?\*/|//[^\n]*", " ", netlist_text, flags=re.S)
+    raw_outputs = len(re.findall(r"\.(?:Q|QN)\s*\(", clean))
+    parsed_outputs = sum(bool(p["Q"] or p["QN"])
+                         for insts in modules.values() for _, _, p in insts)
+    print(f"discover_cells diagnostics: modules={len(modules)} "
+          f"reachable_modules={len(visited_modules)} "
+          f"top_instances={len(modules[args.top])}", file=sys.stderr)
+    print(f"discover_cells diagnostics: raw_Q_QN_connections={raw_outputs} "
+          f"parsed_instances_with_connected_Q_QN={parsed_outputs}", file=sys.stderr)
+    print(f"discover_cells diagnostics: reachable_leaf_instances={n_leaf} "
+          f"excluded_leaf_instances={n_excluded} "
+          f"reachable_module_instances={n_module_instances} "
+          f"module_instances_with_connected_Q_QN={n_connected_module_outputs}",
+          file=sys.stderr)
+    print("discover_cells.py: requires named Q/QN connections on leaf cells; "
+          "check unsupported instance syntax, output pin conventions, "
+          "excluded models, and cell definitions embedded in the netlist.",
+          file=sys.stderr)
     sys.exit("discover_cells.py: no instance with a connected Q or QN: cannot discover the chains")
 
 lines = ["// discover_probes.generated.svh -- discover_cells.py; do not edit.",
