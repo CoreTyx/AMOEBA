@@ -254,7 +254,7 @@ Useful `run.sh` controls:
 | `+SCAN_UNLOAD_NO_RESET` | Select unprotected conventional readout; protection is the default. |
 | `+SCAN_SWEEP` | Additional longer retention experiments; not selected by the campaign. |
 | `+SCAN_TRACE_CYCLES`, `+SCAN_TRACE_SHIFT` | Extra scan-cycle/shift progress diagnostics. |
-| `+SCAN_TIMEOUT_NS=N` | Watchdog: default 1 s simulated time, or 10 s with timing. |
+| `+SCAN_TIMEOUT_NS=N` | Watchdog: default 10 s simulated time in both modes (1 MHz scan). |
 
 D/E/P/H/R reset independently before loading. Their single-capture expectation
 relies on the first-edge fetch interlock and inert controls. Holding external

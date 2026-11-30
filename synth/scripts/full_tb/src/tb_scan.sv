@@ -1525,11 +1525,9 @@ module tb_scan;
 
   initial begin
     longint timeout_ns;
-`ifdef SCAN_TIMING
-    timeout_ns = 64'd10_000_000_000; // 10 s for the full suite with slower shifting
-`else
-    timeout_ns = 1_000_000_000; // 1 s for R1000, I64 and eight S workloads
-`endif
+    // Both modes now scan at 1 MHz; R1000 alone can exceed the old 1 s
+    // zero-delay budget. Keep the same finite watchdog in either mode.
+    timeout_ns = 64'd10_000_000_000;
     void'($value$plusargs("SCAN_TIMEOUT_NS=%d", timeout_ns));
     if (timeout_ns <= 0) $fatal(1, "SCAN_TIMEOUT_NS must be positive");
     #(timeout_ns);

@@ -64,6 +64,9 @@ module pin_tb;
   // RTL the check below compares it with forte_chip's own.
   localparam int BEATS = 2;
 
+  // Declare DFT controls before the clock driver that reads them (VCS).
+  logic test_mode = 1'b0, scan_en = 1'b0, fault_inject = 1'b0;
+
   // ---- clock: 100 MHz unless +CLK_PS ----------------------------------------
   real  half_ns = 5.0;
   real func_period_ns = 10.0, scan_period_ns = 1000.0;
@@ -100,7 +103,6 @@ module pin_tb;
   logic              rst_n;
   initial begin rst_n = 1'bx; #0.5 rst_n = 1'b0; end
   logic [1:0]        irq = 2'b00;
-  logic              test_mode = 1'b0, scan_en = 1'b0, fault_inject = 1'b0;
 
   forte_top dut (
     .core_clk, .rst_n, .io_in, .io_out, .req, .clk_out, .wr, .ready, .rvalid,

@@ -1,6 +1,7 @@
 # Handoff: post-PnR DFT tests with SDF
 
 Status as of 2026-11-27.
+For subsequent changes and current VM run status, see [Handoff 2](HANDOFF_2.md).
 - **Branch:** `dft-postpnr-sdf` on GitHub
   (https://github.com/CoreTyx/AMOEBA/tree/dft-postpnr-sdf), based on
   `dft-hold-integration` (`e56ecf8`). Not merged.
