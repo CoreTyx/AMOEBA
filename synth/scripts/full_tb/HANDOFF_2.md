@@ -15,15 +15,24 @@ The new **SI launch percentage** sets when the bench changes scan-in;
 the **SO sample percentage** sets when it reads scan-out. Both are measured
 from the rising edge at the start of the scan period.
 
-The default functional clock is back to **10 ns / 100 MHz on both benches**.
-Scan/hold uses **1000 ns / 1 MHz**, including zero-delay runs. Clock changes
-finish the current cycle before switching periods.
+Current defaults:
 
-| New campaign flag | Purpose and caveat |
-|---|---|
-| `--func-period-ns N` (default `10`) | Sets functional period globally in full_tb and stage-5 pin tests. `20` means 50 MHz; `4` means 250 MHz. Does not change scan period, SDF or STA constraints. |
-| `--scan-si-pct P` (default `25`) | Moves SI launch for tester-timing experiments. At 1 MHz, SI changes 250 ns after the rising edge; the next rising edge shifts it. `60` restores the earlier 600 ns launch. |
-| `--scan-so-pct P` (default `90`) | Moves SO sampling. At 1 MHz, sampling is 900 ns after the rising edge, 100 ns before the next shift. Require `0 < SI < SO < 100`. |
+- Functional clock: **10 ns / 100 MHz on both benches**.
+- Scan/hold clock: **1000 ns / 1 MHz**, including zero-delay runs.
+- Clock-rate transitions: finish the current cycle before switching periods.
+
+New campaign flags:
+
+- **`--func-period-ns N` (default `10`):** Sets functional period globally in full_tb and
+  stage-5 pin tests. `20` means 50 MHz; `4` means 250 MHz. Does not change scan period, SDF or
+  STA constraints.
+
+- **`--scan-si-pct P` (default `25`):** Moves SI launch for tester-timing experiments. At 1
+  MHz, SI changes 250 ns after the rising edge; the next rising edge shifts it. `60` restores
+  the earlier 600 ns launch.
+
+- **`--scan-so-pct P` (default `90`):** Moves SO sampling. At 1 MHz, sampling is 900 ns after
+  the rising edge, 100 ns before the next shift. Require `0 < SI < SO < 100`.
 
 SI/SO controls affect **full_tb only**. Pin hold tests slow the clock but do not
 shift or sample scan data. Moving SI/SO cannot be assumed to fix internal SRAM,
@@ -32,15 +41,33 @@ races can remain.
 
 Direct `run.sh`/`regress.sh` controls and changed defaults:
 
-| Control | Behavior and reason |
-|---|---|
-| `+FUNC_PERIOD_PS=N` | Existing full_tb control, now supported by the pin bench and forwarded throughout the campaign. Campaign ns values are converted to ps. `+CLK_PS` is a compatibility alias; `FUNC_PERIOD_PS` takes precedence. |
-| `+SCAN_PERIOD_PS=N` | Existing full_tb control, now supported by the pin bench. Default `1000000` ps. Direct runs can override it; the campaign keeps scan/hold at 1 MHz. |
-| `+SCAN_SI_PCT=P`, `+SCAN_SO_PCT=P` | New underlying controls for the campaign phase flags. Percentages track the scan period rather than functional frequency. |
-| `+FUNC_SETTLE_PS=N` | New separate functional observation wait, default `500` ps. Replaces use of the much longer scan settling wait during functional checks. This is a sampling assumption, not a measured routed-clock delay. |
-| `+SCAN_SETTLE_PS=N` | Existing control, now used only for scan settling: default 20000 ps with SDF, 2000 ps without. Both settling waits must precede their next configured SI launch; invalid settings fail early. |
-| `+FPGA_TCO_PS=N`, `+FPGA_SAMPLE_PS=N`, `+FPGA_SAMPLE_REF=core\|clk_out` | Existing link controls with new bench defaults: launch at 37.5% and sample at 62.5% of the functional period, referenced to `core`. Explicit ps overrides remain absolute when the clock changes. These model the external link partner, not FPGA emulation. |
-| `+SCAN_TIMEOUT_NS=N` | Existing override. Default increased to 10 seconds of **simulation time** in both modes because the 1 MHz zero-delay suite exceeded its old 1-second limit. No iterations or checks were removed. |
+- **`+FUNC_PERIOD_PS=N`:** Existing full_tb control, now supported by the pin bench and
+  forwarded throughout the campaign. Campaign ns values are converted to ps. `+CLK_PS` is a
+  compatibility alias; `FUNC_PERIOD_PS` takes precedence.
+
+- **`+SCAN_PERIOD_PS=N`:** Existing full_tb control, now supported by the pin bench. Default
+  `1000000` ps. Direct runs can override it; the campaign keeps scan/hold at 1 MHz.
+
+- **`+SCAN_SI_PCT=P`, `+SCAN_SO_PCT=P`:** New underlying controls for the campaign phase
+  flags. Percentages track the scan period rather than functional frequency.
+
+- **`+FUNC_SETTLE_PS=N`:** New separate functional observation wait, default `500` ps.
+  Replaces use of the much longer scan settling wait during functional checks. This is a
+  sampling assumption, not a measured routed-clock delay.
+
+- **`+SCAN_SETTLE_PS=N`:** Existing control, now used only for scan settling: default 20000 ps
+  with SDF, 2000 ps without. Both settling waits must precede their next configured SI launch;
+  invalid settings fail early.
+
+- **Link controls:** `+FPGA_TCO_PS=N`, `+FPGA_SAMPLE_PS=N`,
+  `+FPGA_SAMPLE_REF=core|clk_out`. Existing link
+  controls with new bench defaults: launch at 37.5% and sample at 62.5% of the functional
+  period, referenced to `core`. Explicit ps overrides remain absolute when the clock changes.
+  These model the external link partner, not FPGA emulation.
+
+- **`+SCAN_TIMEOUT_NS=N`:** Existing override. Default increased to 10 seconds of **simulation
+  time** in both modes because the 1 MHz zero-delay suite exceeded its old 1-second limit. No
+  iterations or checks were removed.
 
 `HOLD_FUNC_PERIOD_PS` is the new internal stage-5 environment setting. The
 campaign forwards it to every program/IRQ run. The shared `pin_link_agent.sv`
@@ -85,13 +112,16 @@ model lists retain that ordering. `build.cmd`, exit status and complete compiler
 output are saved. Matching build flags does not prove both netlists annotate
 the same timing checks.
 
-| Flags added to full_tb to match the pin build | Purpose / caveat |
-|---|---|
-| `-licqueue` | Waits for a VCS license; a quiet process may be waiting rather than hung. |
-| `-lca -suppress=LCA_FEATURES_ENABLED` | Matches pin-build feature enablement and suppresses its feature notice. Does not suppress timing violations. |
-| `-assert svaext` | Matches assertion-language support. |
-| `+lint=TFIPC-L` | Matches pin-build port/interface lint settings. |
-| `+define+PIN_TB_GATE` | Selects gate-build conditional code consistently. |
+- **`-licqueue`:** Waits for a VCS license; a quiet process may be waiting rather than hung.
+
+- **`-lca -suppress=LCA_FEATURES_ENABLED`:** Matches pin-build feature enablement and
+  suppresses its feature notice. Does not suppress timing violations.
+
+- **`-assert svaext`:** Matches assertion-language support.
+
+- **`+lint=TFIPC-L`:** Matches pin-build port/interface lint settings.
+
+- **`+define+PIN_TB_GATE`:** Selects gate-build conditional code consistently.
 
 The existing timing flags remain `+neg_tchk -negdelay +sdfverbose
 +define+NTC +define+RECREM`; full_tb also uses `+define+SCAN_TIMING`.
@@ -103,13 +133,29 @@ variants. They do not guarantee that every SDF check matches the compiled model.
 Message titles below identify the warnings; instance-specific details are
 omitted. **Runtime timing violations still fail.**
 
-| Code and message | Current treatment and consequence |
-|---|---|
-| `SDFCOM_NTCSIS` — `No TimingCheck specified in SDF file`; detail: `No Setup specified in SDF file. Please check if this is intended.` | **New temporary exception**, only for `sram_sp_<N>_<N>` cache instances matching `CacheArray…sramIP`. Counted and reported, including cached pin builds. Other contexts still fail. Missing setup annotation remains unresolved; effective model defaults/combined checks need investigation. A pass does not establish SRAM setup coverage. |
-| `SDFCOM_NIOD` — `Negative IOPATH Delay encountered` | Existing `--ignore-neg-delay` counts these instead of failing annotation. Forwarded to pin builds as `PIN_SDF_IGNORE_NIOD=1`. Does not repair or prove faithful treatment of the affected negative arcs; explicitly not signoff. |
-| `SDFCOM_UHICD` — `Up-hierarchy Interconnect Delay ignored` | Existing exception only for verified wires into `forte_top` outputs. VCS ignores those delays. Full_tb SO sampling does not compensate for the omitted output-wire delay. |
-| `SDFCOM_IWSBA` — `INTERCONNECT will still be annotated` | Existing exception for verified INTERCONNECT entries through assigns. Unlike UHICD, the message says the delay is still annotated. |
-| `SDFCOM_CFTC` — `Cannot find timing check` | Suppressed by the supplied `VCS_FLAGS` option `+warn=noSDFCOM_CFTC` in both inspected builds, **not a new checker exception**. It can hide unmatched checks. The checker rejects it if visible. |
+- **`SDFCOM_NTCSIS` — `No TimingCheck specified in SDF file`; detail: `No Setup specified in
+  SDF file. Please check if this is intended.`:** **New temporary exception**, only for
+  `sram_sp_<N>_<N>` cache instances matching `CacheArray…sramIP`. Counted and reported,
+  including cached pin builds. Other contexts still fail. Missing setup annotation remains
+  unresolved; effective model defaults/combined checks need investigation. A pass does not
+  establish SRAM setup coverage.
+
+- **`SDFCOM_NIOD` — `Negative IOPATH Delay encountered`:** Existing `--ignore-neg-delay`
+  counts these instead of failing annotation. Forwarded to pin builds as
+  `PIN_SDF_IGNORE_NIOD=1`. Does not repair or prove faithful treatment of the affected
+  negative arcs; explicitly not signoff.
+
+- **`SDFCOM_UHICD` — `Up-hierarchy Interconnect Delay ignored`:** Existing exception only for
+  verified wires into `forte_top` outputs. VCS ignores those delays. Full_tb SO sampling does
+  not compensate for the omitted output-wire delay.
+
+- **`SDFCOM_IWSBA` — `INTERCONNECT will still be annotated`:** Existing exception for verified
+  INTERCONNECT entries through assigns. Unlike UHICD, the message says the delay is still
+  annotated.
+
+- **`SDFCOM_CFTC` — `Cannot find timing check`:** Suppressed by the supplied `VCS_FLAGS`
+  option `+warn=noSDFCOM_CFTC` in both inspected builds, **not a new checker exception**. It
+  can hide unmatched checks. The checker rejects it if visible.
 
 For investigation, use a separate paths file with
 `VCS_FLAGS+=(+warn=all -diag=sdf:verbose)` and a fresh build. Compare the original
@@ -132,13 +178,21 @@ It reports evidence without repairing SDF or proving compiled check coverage.
 
 These names identify configurations of the existing tests, not new test algorithms:
 
-| Name | Configuration and what it checks |
-|---|---|
-| `f100_si25` | 100 MHz functional clock, 1 MHz scan, SI launch at 25% and SO sample at 90%. Runs the existing scan/capture/resume checks at this timing schedule. |
-| `SI60` / `si60` | SI launch moved to 60% with SO still at 90%. Tests the same scan behavior with less time between SI launch and the next shift edge. |
-| `full_f100_si25` | Full campaign at `f100_si25`: all existing zero-delay checks and negative controls, timing S plus the 11-job regression per corner, then program/IRQ hold tests. |
-| `full_f100_si25_from_4` | Same configuration restarted with `--from 4`; checks discovery, then reruns stages 4–5. It does not repeat stages 1/3. |
-| Stage-5 quick retry | Reruns the reduced program hold/resume tests after the pin-bench compile fix. Checks program completion and ordered link traffic, without scan shifting. |
+- **`f100_si25`:** 100 MHz functional clock, 1 MHz scan, SI launch at 25% and SO sample at
+  90%. Runs the existing scan/capture/resume checks at this timing schedule.
+
+- **`SI60` / `si60`:** SI launch moved to 60% with SO still at 90%. Tests the same scan
+  behavior with less time between SI launch and the next shift edge.
+
+- **`full_f100_si25`:** Full campaign at `f100_si25`: all existing zero-delay checks and
+  negative controls, timing S plus the 11-job regression per corner, then program/IRQ hold
+  tests.
+
+- **`full_f100_si25_from_4`:** Same configuration restarted with `--from 4`; checks discovery,
+  then reruns stages 4–5. It does not repeat stages 1/3.
+
+- **Stage-5 quick retry:** Reruns the reduced program hold/resume tests after the pin-bench
+  compile fix. Checks program completion and ordered link traffic, without scan shifting.
 
 The SI60 result below used `--quick`: A/M/B/C, one S workload per corner and
 basic-arithmetic holds. It did not run the full 11-job regression or IRQ tests.
@@ -161,14 +215,22 @@ basic-arithmetic holds. It did not run the full 11-job regression or IRQ tests.
   preceding errors at exactly one second. Raising the budget addressed test
   runtime, not a demonstrated DUT deadlock.
 
-Major files: `run.sh`, `postpnr_dft.sh`, `regress.sh`, `src/tb_scan.sv`,
-`src/discover_cells.py`, `src/scan_map.awk`, new `src/sdf_sram_report.py`, and
-`hvl/pin/{pin_tb.sv,hold_regress.sh,pin.sh,sdf_msgs.sh}`. Both READMEs were updated.
-Paths without `hvl/` are relative to `synth/scripts/full_tb/`.
+Major files, relative to `synth/scripts/full_tb/` unless prefixed with `hvl/`:
 
-Focused public-fixture checks passed for clock transitions, timing/argument
-forwarding, model ordering, warning classification and SRAM reports. These are
-harness checks; mapped-netlist evidence comes from the VM runs below.
+- Runners: `run.sh`, `postpnr_dft.sh`, `regress.sh`.
+- Scan bench and mapping: `src/tb_scan.sv`, `src/discover_cells.py`, `src/scan_map.awk`.
+- New SRAM diagnostic: `src/sdf_sram_report.py`.
+- Pin bench: `hvl/pin/pin_tb.sv`, `hvl/pin/hold_regress.sh`.
+- Annotation handling: `hvl/pin/pin.sh`, `hvl/pin/sdf_msgs.sh`.
+- Documentation: this directory's README and `hvl/pin/README.md`.
+
+Focused public-fixture checks passed for:
+
+- Clock transitions and timing/argument forwarding.
+- Model ordering and warning classification.
+- SRAM diagnostic reports.
+
+These are harness checks; mapped-netlist evidence comes from the VM runs below.
 
 ## 6. Results and how to continue
 
@@ -184,10 +246,10 @@ PASS 3 BREAK_MAP control: failed as expected by the runner
 
 Sid restarted with `--from 4` and the output suffix `_from_4`:
 
-| Directory under `results/` | Status |
-|---|---|
-| `full_f100_si25/` | Stages 1–3 reported passing, with one explicit skip. |
-| `full_f100_si25_from_4/` | Continuation for timing and pin holds; completion not yet established. |
+- **`full_f100_si25/`:** Stages 1–3 reported passing, with one explicit skip.
+
+- **`full_f100_si25_from_4/`:** Continuation for timing and pin holds; completion not yet
+  established.
 
 Preserve both summaries. `--from 4` still checks discovery, skips stages 1/3,
 and restarts stage 4 from its beginning. It does not merge results or resume a
@@ -234,6 +296,10 @@ complete timing signoff**, even if every test passes.
    I/S do not independently verify every instruction result or provide exhaustive
    manufacturing-fault coverage.
 
-Preserve timing `sim.log`, `compile.full.log`, `build.cmd`, `timing_summary.log`,
-regression `summary.tsv`/job logs, and the stage-5 directory named in `holds.log`.
+Preserve these logs:
+
+- Timing: `sim.log`, `compile.full.log`, `build.cmd`, `timing_summary.log`.
+- Regression: `summary.tsv` and per-job logs.
+- Pin holds: the stage-5 directory named in `holds.log`.
+
 Keep protected SDFs, netlists and model sources on the VM.
