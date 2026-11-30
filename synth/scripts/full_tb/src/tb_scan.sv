@@ -119,9 +119,9 @@
 // for the TM_SYNC edges before the rise (every phase but S is a legacy
 // session), and enter_hold()/exit_hold() implement the hold protocol for S.
 //
-// Zero-delay defaults match the 100 ns SPF cycle. Relative to the falling
-// edge: SI changes at 10 ns, SO samples at 40 ns, clock rises at 50 ns.
-// Timing mode defaults to a 1000 ns scan cycle; these offsets scale with it.
+// Relative to a rising edge: SI defaults to 0.25T, SO to 0.9T, and the
+// next rising edge shifts at 1.0T. SCAN_SI_PCT/SCAN_SO_PCT override phases.
+// The scan clock defaults to 1000 ns independently of functional frequency.
 
 `timescale 1ns/1ps
 
@@ -207,23 +207,36 @@ module tb_scan;
 
   // Change period only between complete pulses. Scan/arming uses the slow
   // period; functional execution uses its own period. Units here are ns.
-  real func_period_ns = 100.0;
+  real func_period_ns = 10.0; // 100 MHz experiment default; synthesis target is 4 ns
+  real func_settle_ns = 0.5;
+  real scan_si_pct = 25.0, scan_so_pct = 90.0;
+  real scan_period_ns = 1000.0; // independent of functional clock in both modes
 `ifdef SCAN_TIMING
-  real scan_period_ns = 1000.0;
   real settle_ns = 20.0;
 `else
-  real scan_period_ns = 100.0;
   real settle_ns = 2.0;
 `endif
-  real active_half_ns = 50.0;
+  real active_half_ns = 5.0;
+  realtime last_rise_ns = 0.0;
+  bit clock_has_risen = 0;
+  bit active_scan_clock = 0;
   bit clock_configured = 0;
   initial begin : clock_driver
     wait (clock_configured);
+    active_half_ns = ((test_mode === 1'b1) || (scan_en === 1'b1))
+                     ? scan_period_ns / 2.0 : func_period_ns / 2.0;
+    #(active_half_ns); // initial low half-cycle
     forever begin
-      active_half_ns = ((test_mode === 1'b1) || (scan_en === 1'b1))
-                       ? scan_period_ns / 2.0 : func_period_ns / 2.0;
-      #(active_half_ns) clk = 1'b1;
+      // Choose the period at the rising edge and keep it for both halves.
+      // cycle() can then schedule SI/SO relative to this edge even when the
+      // controls request a different rate for the following cycle.
+      active_scan_clock = (test_mode === 1'b1) || (scan_en === 1'b1);
+      active_half_ns = active_scan_clock ? scan_period_ns / 2.0 : func_period_ns / 2.0;
+      last_rise_ns = $realtime;
+      clock_has_risen = 1;
+      clk = 1'b1;
       #(active_half_ns) clk = 1'b0;
+      #(active_half_ns);
     end
   end
 
@@ -242,7 +255,7 @@ module tb_scan;
   int case_repeats = 1, cases_selected = 0, checks_skipped = 0;
   int unsigned scan_seed = 1;
   int random_iters = 1000, exec_iters = 64;
-  real launch_ns = 2.0; // post-synthesis FPGA_TCO_PS convention
+  real launch_ns = 3.75; // 37.5% functional period; FPGA_TCO_PS overrides
   // Set +SCAN_NO_DUMP to omit large failure snapshots.
   // Set +SCAN_TRACE_CYCLES for per-clock traces or +SCAN_TRACE_SHIFT for shift progress.
   initial begin
@@ -422,14 +435,27 @@ module tb_scan;
 
   // One test cycle: drive scan-in, strobe scan-out, clock.  Returns just after
   // the edge, so a pin changed after it is stable for the whole next cycle.
+  function automatic real edge_settle_ns();
+    return active_scan_clock ? settle_ns : func_settle_ns;
+  endfunction
+
   task automatic cycle(input logic [N:1] in_bits, output logic [N:1] out_bits);
-    if (trace_cycles) $display("[%0t] TRACE cycle START: SI=%b SE=%b TM=%b RST=%b", $time, in_bits, scan_en, test_mode, rst_n);
-    @(negedge clk); #(active_half_ns * 0.2);
+    realtime si_at, so_at;
+    if (trace_cycles) $display("[%0t] TRACE cycle START: SI=%b SE=%b TM=%b RST=%b", $realtime, in_bits, scan_en, test_mode, rst_n);
+    // Calls return just after a rising edge. Anchor to that same edge:
+    // waiting for another one here would shift an unobserved extra bit.
+    if (!clock_has_risen) @(posedge clk);
+    si_at = last_rise_ns + active_half_ns * 2.0 * scan_si_pct / 100.0;
+    so_at = last_rise_ns + active_half_ns * 2.0 * scan_so_pct / 100.0;
+    if ($realtime > si_at)
+      $fatal(1, "scan cycle missed SI launch; increase SCAN_SI_PCT or reduce post-edge settling");
+    #(si_at - $realtime);
     si = in_bits;
-    #(active_half_ns * 0.6);
+    if (trace_cycles) $display("[%0t] TRACE cycle DRIVE: SI=%b", $realtime, in_bits);
+    #(so_at - $realtime);
     out_bits = so;
-    if (trace_cycles) $display("[%0t] TRACE cycle SAMPLE: SI=%b SO=%b", $time, in_bits, out_bits);
-    @(posedge clk); #((settle_ns > launch_ns) ? settle_ns : launch_ns);
+    if (trace_cycles) $display("[%0t] TRACE cycle SAMPLE: SI=%b SO=%b", $realtime, in_bits, out_bits);
+    @(posedge clk); #(edge_settle_ns());
   endtask
 
   task automatic idle(input int n);
@@ -761,7 +787,7 @@ module tb_scan;
     set_se(1'b0);
     $display("[%0t] TRACE hold: SE=0, %s", $time, func_cyc == 0 ? "one capture edge" : "enter functional mode");
     if (func_cyc == 0) begin
-      @(posedge clk); #((settle_ns > launch_ns) ? settle_ns : launch_ns);
+      @(posedge clk); #(edge_settle_ns());
     end
     else begin
       if (!keep_test_mode) test_mode = 1'b0;
@@ -1348,13 +1374,21 @@ module tb_scan;
     int timing_ps, seed_state;
     real min_half_ns, link_sample_ns;
     if ($value$plusargs("FUNC_PERIOD_PS=%d", timing_ps)) func_period_ns = timing_ps / 1000.0;
+    else if ($value$plusargs("CLK_PS=%d", timing_ps)) func_period_ns = timing_ps / 1000.0;
     if ($value$plusargs("SCAN_PERIOD_PS=%d", timing_ps)) scan_period_ns = timing_ps / 1000.0;
     if ($value$plusargs("SCAN_SETTLE_PS=%d", timing_ps)) settle_ns = timing_ps / 1000.0;
+    if ($value$plusargs("FUNC_SETTLE_PS=%d", timing_ps)) func_settle_ns = timing_ps / 1000.0;
+    void'($value$plusargs("SCAN_SI_PCT=%f", scan_si_pct));
+    void'($value$plusargs("SCAN_SO_PCT=%f", scan_so_pct));
     min_half_ns = ((func_period_ns < scan_period_ns) ? func_period_ns : scan_period_ns) / 2.0;
     if (!(func_period_ns >= 0.010 && scan_period_ns >= 0.010))
       $fatal(1, "FUNC_PERIOD_PS and SCAN_PERIOD_PS must be at least 10 ps");
-    if (!(settle_ns > 0 && settle_ns < min_half_ns))
-      $fatal(1, "SCAN_SETTLE_PS must be positive and less than either clock half-period");
+    if (!(scan_si_pct > 0 && scan_si_pct < scan_so_pct && scan_so_pct < 100))
+      $fatal(1, "require 0 < SCAN_SI_PCT < SCAN_SO_PCT < 100");
+    if (!(settle_ns > 0 && settle_ns < scan_period_ns * scan_si_pct / 100.0))
+      $fatal(1, "SCAN_SETTLE_PS must precede the next SI launch");
+    if (!(func_settle_ns > 0 && func_settle_ns < func_period_ns * scan_si_pct / 100.0))
+      $fatal(1, "FUNC_SETTLE_PS must precede the next cycle launch");
     void'($value$plusargs("SCAN_PHASES=%s", phase_order));
     void'($value$plusargs("SCAN_CASE=%s", case_filter));
     void'($value$plusargs("SCAN_OP=%s", scan_op));
@@ -1380,13 +1414,25 @@ module tb_scan;
     end
     if (random_iters < 1 || exec_iters < 1 || resume_progs < 1 || resume_budget < 1)
       $fatal(1, "iteration counts must be positive");
+    launch_ns = func_period_ns * 0.375;
     if ($value$plusargs("FPGA_TCO_PS=%d", timing_ps)) launch_ns = timing_ps / 1000.0;
     if (!(launch_ns > 0 && launch_ns < min_half_ns))
       $fatal(1, "FPGA_TCO_PS must be positive and less than either clock half-period");
-    link_sample_ns = 5.0;
+    link_sample_ns = func_period_ns * 0.625;
     if ($value$plusargs("FPGA_SAMPLE_PS=%d", timing_ps)) link_sample_ns = timing_ps / 1000.0;
-    if (!(link_sample_ns > 0 && link_sample_ns < min_half_ns))
-      $fatal(1, "FPGA_SAMPLE_PS must be positive and less than either clock half-period");
+    if (!(link_sample_ns > 0 && link_sample_ns < func_period_ns))
+      $fatal(1, "FPGA_SAMPLE_PS must be positive and less than the functional clock period");
+    // Configure only this bench's agent instance; the shared pin bench keeps
+    // its own defaults. Explicit plusargs remain authoritative.
+    link.tco_ns = launch_ns;
+    link.sample_ns = link_sample_ns;
+    begin
+      string sample_ref = "core";
+      void'($value$plusargs("FPGA_SAMPLE_REF=%s", sample_ref));
+      if (!(sample_ref == "core" || sample_ref == "clk_out"))
+        $fatal(1, "FPGA_SAMPLE_REF must be core or clk_out");
+      link.sample_core = sample_ref == "core";
+    end
     if (case_repeats < 1) $fatal(1, "SCAN_REPEAT must be positive");
     if (scan_op != "capture" && scan_op != "load" && scan_op != "both")
       $fatal(1, "SCAN_OP must be capture, load, or both");
@@ -1410,6 +1456,9 @@ module tb_scan;
     set_se(1'b0);
     $display("[%0t] CLOCK: functional period=%0.3f ns (%0.3f MHz), scan/arm period=%0.3f ns (%0.3f MHz), post-edge settle=%0.3f ns",
              $time, func_period_ns, 1000.0/func_period_ns, scan_period_ns, 1000.0/scan_period_ns, settle_ns);
+    $display("[%0t] FUNCTIONAL TIMING: settle=%0.3f ns, link launch=%0.3f ns, link sample=%0.3f ns reference=%s",
+             $time, func_settle_ns, launch_ns, link_sample_ns, link.sample_core ? "core" : "clk_out");
+    $display("[%0t] SCAN TIMING: SI launch=%0.3f%%T; SO sample=%0.3f%%T; shift edge=100%%T", $time, scan_si_pct, scan_so_pct);
     clock_configured = 1;
     #0.5; rst_n = 1'b0;
     idle(20); rst_n = 1'b1; idle(5);
@@ -1477,7 +1526,7 @@ module tb_scan;
   initial begin
     longint timeout_ns;
 `ifdef SCAN_TIMING
-    timeout_ns = 10_000_000_000; // 10 s for the full suite with slower shifting
+    timeout_ns = 64'd10_000_000_000; // 10 s for the full suite with slower shifting
 `else
     timeout_ns = 1_000_000_000; // 1 s for R1000, I64 and eight S workloads
 `endif

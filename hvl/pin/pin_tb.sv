@@ -66,11 +66,19 @@ module pin_tb;
 
   // ---- clock: 100 MHz unless +CLK_PS ----------------------------------------
   real  half_ns = 5.0;
+  real func_period_ns = 10.0, scan_period_ns = 1000.0;
+  bit clock_configured = 0;
   logic core_clk = 1'b0;
   initial begin
-    int v;
-    if ($value$plusargs("CLK_PS=%d", v)) half_ns = v / 2000.0;
-    forever #(half_ns) core_clk = ~core_clk;
+    wait (clock_configured);
+    half_ns = func_period_ns / 2.0;
+    #(half_ns);
+    forever begin
+      half_ns = (test_mode || scan_en) ? scan_period_ns / 2.0 : func_period_ns / 2.0;
+      core_clk = 1'b1;
+      #(half_ns) core_clk = 1'b0;
+      #(half_ns);
+    end
   end
 
   // ---- pins -----------------------------------------------------------------
@@ -134,7 +142,31 @@ module pin_tb;
 
   initial begin
     int v;
+    real sample_ns;
+    string sample_ref;
+    if ($value$plusargs("FUNC_PERIOD_PS=%d", v)) func_period_ns = v / 1000.0;
+    else if ($value$plusargs("CLK_PS=%d", v)) func_period_ns = v / 1000.0;
+    if ($value$plusargs("SCAN_PERIOD_PS=%d", v)) scan_period_ns = v / 1000.0;
+    if (!(func_period_ns >= 0.010 && scan_period_ns >= 0.010))
+      $fatal(1, "functional and scan periods must be at least 10 ps");
+    tco_ns = func_period_ns * 0.375;
     if ($value$plusargs("FPGA_TCO_PS=%d", v)) tco_ns = v / 1000.0;
+    sample_ns = func_period_ns * 0.625;
+    if ($value$plusargs("FPGA_SAMPLE_PS=%d", v)) sample_ns = v / 1000.0;
+    sample_ref = "core";
+    void'($value$plusargs("FPGA_SAMPLE_REF=%s", sample_ref));
+    if (!(sample_ref == "core" || sample_ref == "clk_out"))
+      $fatal(1, "FPGA_SAMPLE_REF must be core or clk_out");
+    if (!(tco_ns > 0 && tco_ns < func_period_ns / 2.0 && tco_ns < scan_period_ns / 2.0))
+      $fatal(1, "FPGA_TCO_PS must fit both clock half-periods");
+    if (!(sample_ns > 0 && sample_ns < func_period_ns))
+      $fatal(1, "FPGA_SAMPLE_PS must fit the functional period");
+    link.tco_ns = tco_ns;
+    link.sample_ns = sample_ns;
+    link.sample_core = sample_ref == "core";
+    $display("[PIN_TB] TIMING functional=%0.3f ns scan/hold=%0.3f ns launch=%0.3f ns sample=%0.3f ns ref=%s",
+             func_period_ns, scan_period_ns, tco_ns, sample_ns, sample_ref);
+    clock_configured = 1;
     if ($value$plusargs("MAX_ERRORS=%d", v))  max_errors = v;
     if ($test$plusargs("FPGA_X_IN_RESET"))    x_in_reset = 1;
     if (x_in_reset) begin irq = 'x; fault_inject = 1'bx; end

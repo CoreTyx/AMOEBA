@@ -12,6 +12,9 @@
 #   HOLD_IGNORE_NIOD=1  SDF builds: SDFCOM_NIOD counted, not failed (not sign-off)
 #   HOLD_PROGRAMS     the programs (default basic_arith, sorting_algo, hold_state)
 #   HOLD_IRQ=0        skip the interrupt case
+#   HOLD_FUNC_PERIOD_PS  functional period (default 10000 ps, 100 MHz).
+#                     Scan/hold remains 1000000 ps; link offsets scale with
+#                     the functional period (launch 37.5%, sample 62.5%).
 #   PIN_VM_PATHS      as pin.sh
 # Each held run is compared (--no-cycles) with an unheld run of the SAME build,
 # so a gate run needs no RTL golden.  With an SDF, pin.sh fails a run on any
@@ -96,6 +99,11 @@ image() {   # image <program>: the program, or its prebuilt .lst
 }
 [[ $HAVE_CC == 1 && ${HOLD_PREBUILT:-0} != 1 ]] || echo "NOTE: prebuilt images from hvl/pin/hold_images/" | tee -a "$OUT/SUMMARY"
 failed=0
+hold_func_ps=${HOLD_FUNC_PERIOD_PS:-10000}
+[[ "$hold_func_ps" =~ ^[0-9]+$ ]] && [ "$hold_func_ps" -ge 10 ] \
+  || { echo "HOLD_FUNC_PERIOD_PS must be an integer >= 10" >&2; exit 2; }
+timing_args=(+FUNC_PERIOD_PS="$hold_func_ps" +SCAN_PERIOD_PS=1000000)
+echo "NOTE: tester timing: functional=${hold_func_ps} ps scan/hold=1000000 ps; link launch=37.5%T sample=62.5%T" | tee -a "$OUT/SUMMARY"
 # pin.sh removes each run directory before starting. Keep this invocation's
 # runs separate from earlier campaigns, including stopped jobs on an NFS VM.
 run_root="$OUT/runs"
@@ -110,11 +118,12 @@ for corner in "${CORNERS[@]}"; do
   export PIN_RUNS="$run_root/${corner:-untimed}"
   "$PIN" build > "$OUT/build$sfx.log" 2>&1 || { echo "FAIL build ($label): see $OUT/build$sfx.log" | tee -a "$OUT/SUMMARY"; failed=1; continue; }
   grep -E '^build: (SDF|--ignore|dropped)' "$OUT/build$sfx.log" | sed "s|$ROOT/||g; s|SDF /[^ ]*|SDF|" || true
+  grep '^build: SDF WARNING:' "$OUT/build$sfx.log" >> "$OUT/SUMMARY" || true
   RUNS=$("$PIN" runs-dir)
   for program in "${PROGRAMS[@]}"; do
     name=$(basename "${program%.*}")
     for profile in fast gapped; do
-        args=(+FPGA_GAP_PCT=0 +FPGA_RD_LAT=0 +DFT_HOLD_SE=0)
+        args=("${timing_args[@]}" +FPGA_GAP_PCT=0 +FPGA_RD_LAT=0 +DFT_HOLD_SE=0)
         if [[ $profile == gapped ]]; then
             # scan_en high through the hold shifts every scan chain.  On RTL the
             # chains are one-flop placeholders, so that only exercises the
@@ -123,7 +132,7 @@ for corner in "${CORNERS[@]}"; do
             # program by design.  Gate runs hold with scan_en low; shifting
             # with a reload is full_tb phase S.
             se=1; [[ $DUT == gate ]] && se=0
-            args=(+FPGA_GAP_PCT=25 +FPGA_RD_LAT=7 +DFT_HOLD_SE=$se)
+            args=("${timing_args[@]}" +FPGA_GAP_PCT=25 +FPGA_RD_LAT=7 +DFT_HOLD_SE=$se)
         fi
         base="$RUNS/${name}_hold_${profile}_base"
         held="$RUNS/${name}_hold_${profile}_held"
@@ -147,8 +156,8 @@ for corner in "${CORNERS[@]}"; do
     status=PASS
     base="$RUNS/irq_hold_irq_base"
     held="$RUNS/irq_hold_irq_held"
-    TAG=hold_irq_base "$PIN" run "$(image hvl/pin/tests/irq.c)" hvl/pin/tests/irq.cmd > "$OUT/irq${sfx}_base.log" 2>&1 || status=FAIL
-    TAG=hold_irq_held "$PIN" run "$(image hvl/pin/tests/irq.c)" hvl/pin/tests/irq_hold.cmd > "$OUT/irq${sfx}_held.log" 2>&1 || status=FAIL
+    TAG=hold_irq_base "$PIN" run "$(image hvl/pin/tests/irq.c)" hvl/pin/tests/irq.cmd "${timing_args[@]}" > "$OUT/irq${sfx}_base.log" 2>&1 || status=FAIL
+    TAG=hold_irq_held "$PIN" run "$(image hvl/pin/tests/irq.c)" hvl/pin/tests/irq_hold.cmd "${timing_args[@]}" > "$OUT/irq${sfx}_held.log" 2>&1 || status=FAIL
     holds=$(zcat -f "$held/sim.log" 2>/dev/null | grep -c '^\[PIN_TB\] dft_hold ' || true)
     tchk=$(zcat -f "$base/sim.log" "$held/sim.log" 2>/dev/null | grep -c 'Timing violation' || true)
     [[ $holds == 4 ]] || status=FAIL

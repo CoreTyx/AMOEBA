@@ -52,7 +52,8 @@
 #     except SDFCOM_UHICD on a wire into a forte_top output port, and
 #     SDFCOM_IWSBA on an INTERCONNECT through an assign (still annotated),
 #     and, with PIN_SDF_IGNORE_NIOD=1, SDFCOM_NIOD (negative IOPATH delay),
-#   - an annotation VCS does not report completed with 0 errors and 0 warnings,
+#     plus the temporary missing-Setup NTCSIS exception for cache SRAM models,
+#   - an annotation VCS does not report completed with 0 errors and only accepted warnings,
 # and every run of it fails on any 'Timing violation' (setup, hold, recovery,
 # removal, width, period) not matched by PIN_WAIVERS, even if the bench passed.
 # One simulation at a time per checkout: generate_memory_file.py writes a
@@ -371,13 +372,13 @@ build() {
   echo "build: OK"
 }
 
-# The SDF must annotate completely.  Fails the build on:
+# Annotation must finish with only the exceptions in sdf_msgs.sh. Fails on:
 #   - any VCS SDF message: SDFCOM_* (an SDF instance, port, arc or check it
 #     could not find or apply -- delays or checks silently missing) and every
 #     other SDF* tag, e.g. SDFPE (a parse error, after which VCS ABORTS the
 #     annotation and the build would otherwise run with no delays at all);
 #   - an annotation that did not end in "SDF annotation completed" with
-#     "Total errors: 0" and "Total warnings: 0", or that VCS reports aborted.
+#     "Total errors: 0" and an accepted warning count, or that VCS reports aborted.
 sdf_gate() {
   local bad summ now
   now="$(src_hash)"
@@ -390,25 +391,30 @@ sdf_gate() {
   # netlist, SDF path/size/mtime, corner) annotated cleanly before.
   if grep -q "design hasn't changed and need not be recompiled" "$BUILD/build.log"; then
     if [ "$ok_rec" = "$now strict" ] || [ "$ok_rec" = "$now $mode" ]; then
-      echo "build: SDF $SDF ($SDF_CORNER) unchanged since it annotated completely"
+      echo "build: SDF $SDF ($SDF_CORNER) unchanged; reusing previous annotation result"
+      [ ! -s "$BUILD/sdf_notes" ] || cat "$BUILD/sdf_notes"
       return 0
     fi
     sdf_fail "VCS did not recompile, and this configuration has no record of a clean annotation"
   fi
   # The message rules (accepted SDFCOM_UHICD / SDFCOM_IWSBA / with
-  # PIN_SDF_IGNORE_NIOD=1 SDFCOM_NIOD, each checked against its SDF line; any
+  # PIN_SDF_IGNORE_NIOD=1 SDFCOM_NIOD; temporary cache-SRAM NTCSIS; any
   # other SDF* message, or an incomplete annotation, fails) live in
   # sdf_msgs.sh, shared with synth/scripts/full_tb/run.sh.  UHICD wires are
   # measured by postpnr/sdf_out_wires.py, which tightens the output-window check.
   # shellcheck source=sdf_msgs.sh
   source "$P/sdf_msgs.sh"
   sdf_classify "$BUILD/build.log" "$SDF" "$mode" || sdf_fail "$SDFM_ERR"
-  local uh_n=$SDFM_UH iw_n=$SDFM_IW nn_n=$SDFM_NN
+  local uh_n=$SDFM_UH iw_n=$SDFM_IW nn_n=$SDFM_NN ns_n=$SDFM_NS
+  : > "$BUILD/sdf_notes"
+  if [ "$ns_n" -gt 0 ]; then
+    echo "build: SDF WARNING: $ns_n SDFCOM_NTCSIS tolerated; cache SRAM setup annotation incomplete -- not a sign-off run" | tee "$BUILD/sdf_notes"
+  fi
   # Recorded as strict when no NIOD was actually ignored.
   if [ "$nn_n" -gt 0 ]; then echo "$now niod"; else echo "$now strict"; fi > "$BUILD/sdf_ok"
   [ "$nn_n" -gt 0 ] && echo "build: --ignore-neg-delay: $nn_n SDFCOM_NIOD (negative IOPATH delay) IGNORED -- not a sign-off build"
-  if [ $((uh_n + iw_n)) -gt 0 ]; then
-    echo "build: SDF $SDF ($SDF_CORNER) annotated completely: 0 errors; $uh_n SDFCOM_UHICD (wires into forte_top output ports, run.sh compensates), $iw_n SDFCOM_IWSBA (INTERCONNECT through an assign, still annotated); no other SDF* message"
+  if [ $((uh_n + iw_n + ns_n)) -gt 0 ]; then
+    echo "build: SDF $SDF ($SDF_CORNER) annotation completed: 0 errors; $uh_n SDFCOM_UHICD (wires into forte_top output ports, run.sh compensates), $iw_n SDFCOM_IWSBA (INTERCONNECT through an assign, still annotated), $ns_n SDFCOM_NTCSIS (cache SRAM setup annotation incomplete); no other SDF* message"
   else
     echo "build: SDF $SDF ($SDF_CORNER) annotated completely: 0 errors, 0 warnings, no SDF* messages"
   fi
@@ -417,7 +423,7 @@ sdf_gate() {
 # A failed annotation leaves no runnable build, and makes VCS recompile next
 # time instead of calling the design unchanged.
 sdf_fail() {
-  rm -f "$BUILD/srchash" "$BUILD/sdf_ok" "$BUILD/simv.daidir/.vcs.timestamp"
+  rm -f "$BUILD/srchash" "$BUILD/sdf_ok" "$BUILD/sdf_notes" "$BUILD/simv.daidir/.vcs.timestamp"
   die "SDF annotation: $*"
 }
 

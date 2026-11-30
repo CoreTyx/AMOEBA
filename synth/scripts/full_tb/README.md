@@ -1,342 +1,454 @@
-# Full scan testbench
+# Full scan verification
 
 ## Run flow
 
-**Create `paths.sh` beside `run.sh` before running the bench or regression.**
-Use VCS and matching netlist, scandef, logical-phase and simulation models.
-The synthesis/scan flow is documented in [DFT_FLOW.md](../../DFT_FLOW.md).
+Run synthesis and mapped-netlist simulation on the VM with the licensed tools
+and models. From `synth/`, `make` defaults to full-scope DFT synthesis and scan
+insertion. See [DFT_FLOW.md](../../DFT_FLOW.md) for synthesis inputs and outputs.
+This testbench does not run synthesis or PnR.
+
+For post-PnR verification, create a paths file containing the matching netlist,
+SDF and simulation models. A scanDEF is optional. From the repository root:
 
 ```bash
-# From synth/, after configuring the VM's synthesis libraries:
-make                         # loads Synopsys; full-scope synthesis and insertion
-cd scripts/full_tb
-# Create paths.sh here, then:
-./run.sh --regen
-./regress.sh
+cp hvl/pin/vm_paths.example.sh ../vm_paths.sh   # once; fill in the paths
+# Load the site's VCS environment before running.
+cd synth/scripts/full_tb
+
+# Initial setup check; use discovered chains instead of external scanDEF files.
+./postpnr_dft.sh --vm-paths /path/to/vm_paths.sh \
+  --ignore-scandef --quick --out setup_check
+
+# Full campaign, both min and max SDF entries.
+./postpnr_dft.sh --vm-paths /path/to/vm_paths.sh \
+  --ignore-scandef --out full_campaign
 ```
 
-Example local `paths.sh` (ordinary Bash assignments; no export needed):
+Add `--ignore-neg-delay` only to permit `SDFCOM_NIOD` annotation warnings;
+results are marked not sign-off. Cache-SRAM missing-Setup `SDFCOM_NTCSIS`
+warnings are temporarily nonfatal without an extra flag; see Timing below.
+Use a fresh `--out` name for each run.
+
+For one focused simulation:
 
 ```bash
-NETLIST=/path/to/synout/dft/forte_top.gate.v
-SCANDEF=/path/to/synout/dft/forte_top.scandef
-LOGICAL_PHASE=/path/to/synout/dft/forte_top.scan_phase.txt
+./run.sh --vm-paths /path/to/vm_paths.sh --ignore-scandef +SCAN_PHASES=C
+./run.sh --vm-paths /path/to/vm_paths.sh --ignore-scandef +SCAN_PHASES=S
+./run.sh --vm-paths /path/to/vm_paths.sh --ignore-scandef \
+  --timing --corner min +SCAN_PHASES=S
+```
+
+`--ignore-scandef` also regenerates the testbench mapping from cached discovery.
+It does not rerun the discovery simulation when its cache is valid.
+
+## Paths and models
+
+A paths file is required. Use ordinary Bash assignments, without `export`;
+Bash model arrays cannot be passed to child scripts by exporting them.
+For a campaign, use one post-PnR design in `NETLIST` and its SDF in `SDF`:
+
+```bash
+NETLIST="/path/to/forte_top.pnr.v"
+SDF="/path/to/forte_top.pnr.sdf"
+SDF_CORNER=min                         # run.sh default; campaign selects min,max
+PDK_FIRST=()                          # primitives/headers needed before models
 STDCELL_MODELS=(/path/to/cells/*.v)
 SRAM_MODELS=(/path/to/srams/*.v)
 PAD_MODELS=(/path/to/pads.v)
 VCS_FLAGS=()
-# --timing uses this separate post-P&R output set. Set the actual filenames.
-PNR_DIR=/groups/ece427-group4/experiment2/pnr/pnrout
-PNR_NETLIST="$PNR_DIR/your_postroute_netlist.v"
-SDF="$PNR_DIR/your_postroute_delays.sdf"
-SDF_CORNER=min                          # min | typ | max
-PNR_SCANDEF="$PNR_DIR/forte_top.scandef"
-PNR_LOGICAL_PHASE="$PNR_DIR/forte_top.scan_phase.txt"
-# Optional if hdl/ and hvl/ are not at their repository-relative locations:
-# LINK_PKG=/path/to/forte_link_pkg.sv
-# LINK_AGENT=/path/to/pin_link_agent.sv
+IGNORE_CELLS=()                       # optional quoted physical-only cell globs
+
+# Optional, verified metadata for this exact netlist:
+# SCANDEF="/path/to/forte_top.scandef"
+# LOGICAL_PHASE="/path/to/forte_top.scan_phase.txt"
 ```
 
-Library/model paths accept files, globs, directories or Bash arrays. Keep
-netlists and licensed models local. The default simulation is zero-delay.
-`--timing` selects `PNR_NETLIST`, `SDF` and the PNR metadata from this file.
-It never falls back to the synthesis `NETLIST`, `SCANDEF` or `LOGICAL_PHASE`.
+Model lists accept files, expanded globs or directories of `.v`/`.sv` files.
+Supply timing-capable models for timing runs. `IGNORE_CELLS` creates empty
+modules only for identified physical-only cells, not functional cells.
+`PDK_FIRST` controls compilation order; it is not a flop-exclusion list.
+Keep standard-cell, SRAM and pad lists specific to their roles.
 
-`--regen` creates the scan map and enabled internal hookups in `sim/`
-(zero-delay) or `sim/timing/` (post-P&R timing). Repeat
-it after netlist, scandef, phase, mapping or hookup-generator changes; other
-runs reuse the cached files. Update `src/scan_map.awk` when register names or
-classifications change. The synthesis flow writes the logical phase file:
-`0` means physical Q matches the RTL bit, `1` means inverted storage. Keep it
-from the same synthesis/insertion run; Q/QN scan-path inversion is accounted
-for separately. Without explicit `LOGICAL_PHASE`, the runner checks local
-`scan_phase.txt`, then the file beside the scandef. No stale checked-in hookup
-snapshot is used.
+Paths-file lookup:
 
-```bash
-./run.sh                                      # reuse metadata; full defaults
-./run.sh +SCAN_PHASES=S +SCAN_OP=both          # focused hold/resume
-./run.sh +SCAN_PHASES=H +SCAN_OP=both +SCAN_SENTINEL
-./run.sh +define+BREAK_SE                     # negative control: must fail
-./run.sh +define+BREAK_MAP                    # negative control: must fail
-./run.sh clean                               # preserve cached metadata
-```
+- `--vm-paths FILE`, then `$VM_PATHS`, then `../vm_paths.sh` beside the checkout,
+  then `hvl/pin/vm_paths.sh`.
+- `run.sh` additionally accepts a paths file as its first argument and falls
+  back to `paths.sh` beside `run.sh`. The campaign has no `paths.sh` fallback;
+  pass that file explicitly if using it.
 
-A/M/B are prerequisites and always execute. Remaining phases follow
-`+SCAN_PHASES=<letters>`; default `CDEPHFRIS`. `+SCAN_CASE=<substring>` selects
-cases; selecting no executable case fails. `+SCAN_REPEAT=n` repeats cases.
-Plain runs default to load+capture checks (`SCAN_OP=both`), baseline sentinels,
-R1000, I64 and eight S workloads. These defaults apply to timing runs too.
-`+SCAN_NO_SENTINEL` disables baseline sentinels for focused debugging; the older
-`+SCAN_SENTINEL` remains accepted but is no longer necessary.
-Inputs launch after the clock edge (`+FPGA_TCO_PS`, default 2000 ps), and scan
-outputs are sampled before the next shift edge. Test-mode entry waits three
-clocks for the synchronizer. The default clock is 100 ns (10 MHz).
+`run.sh` can also test a synthesis netlist in zero-delay mode. With `--timing`,
+`PNR_NETLIST` overrides `NETLIST` when set; `PNR_SCANDEF` and
+`PNR_LOGICAL_PHASE` select its metadata, with defaults under `PNR_DIR`.
+Without `PNR_NETLIST`, timing uses `NETLIST` and accepts the PNR metadata
+variables as overrides of `SCANDEF`/`LOGICAL_PHASE`. For the campaign, keeping
+`PNR_NETLIST` unset avoids accidentally testing different netlists in its
+zero-delay and timing stages. `.gz` netlists and SDFs are supported.
 
-## Post-PnR from vm_paths.sh (the .v and the .sdf only)
+## What each runner does
 
-On the VM, with only the post-PnR netlist and its SDF:
-
-```bash
-cp hvl/pin/vm_paths.example.sh ../vm_paths.sh   # once, BESIDE the checkout: fill in
-                                               # NETLIST, SDF, the models, IGNORE_CELLS
-synth/scripts/full_tb/postpnr_dft.sh --quick --ignore-neg-delay   # minutes: setup check
-synth/scripts/full_tb/postpnr_dft.sh --ignore-neg-delay           # hours: the full run
-```
-
-Every script looks for the paths file in this order: `--vm-paths FILE`, then
-`$VM_PATHS`, then `vm_paths.sh` beside the checkout (`<repo>/../vm_paths.sh`),
-then `hvl/pin/vm_paths.sh`. Keeping it beside the checkout means a newly
-unpacked copy of the repo never replaces it.
-
-Paste back `synth/scripts/full_tb/results/<stamp>/SUMMARY`. It holds counts,
-verdicts and RTL register names only. It never holds cell names, model text or
-SDF values; the full logs stay in `results/<stamp>.tgz` on the VM.
-
-| Stage | What it proves |
+| Runner | Work performed |
 |---|---|
-| 1 preflight | Every vm_paths file exists, `vcs` is on PATH, the netlist has `forte_top`, and the SDF has `TIMINGCHECK`. |
-| 2 discover | Chain order, scan-path inversions and logical phase, found by simulating the netlist (below). |
-| 3 zero-delay | All phases pass on the PnR netlist with the discovered data. `BREAK_SE` and `BREAK_MAP` fail. A failure here is the data or the logic, not timing. |
-| 4 timing, per corner | Phase S with the SDF: 40 hold / scan-out / scan-in / resume cases. Then the 11 regression jobs. Timing checks are on, and any violation fails. |
-| 5 holds, per corner | The pin bench's hold regression on the netlist with the SDF. Programs with 16 holds (and the IRQ case) give the same link traffic as without the holds. |
+| `run.sh` | Builds and runs one `tb_scan` simulation. Default: zero-delay, all phases, load and capture. Timing requires `--timing`; one corner per invocation. |
+| `regress.sh` | Runs 11 directed/full-suite `run.sh` jobs and preserves their logs. Can run zero-delay or one SDF corner. |
+| `postpnr_dft.sh` | Runs discovery, zero-delay checks, negative controls, timing tests at min/max, and the separate pin-bench hold regression. |
+| `hvl/pin/hold_regress.sh` | Runs programs with and without holds, then compares execution results and ordered link traffic. Gate runs do not shift scan data; phase S tests unload/restore. |
 
-`--corners min,max` is the default; min covers hold. `--from N` skips earlier stages
-(discovery is cached). `--ignore-neg-delay` lets `SDFCOM_NIOD` (negative IOPATH
-delays) through, and marks every affected line "not sign-off".
+Full_tb matches the pin gate build: PDK_FIRST, pad/SRAM models, link package,
+physical stubs, netlist, required bench sources, then standard-cell `-v`
+libraries. Model-list order and overlap are preserved, including files listed
+as both ordinary sources and libraries. Both use the pin bench's VCS base
+options and timing flags; full_tb adds scan-specific defines/includes.
+`VCS_FLAGS` supplies optional debug/parallel/warning options in either runner.
+Each full_tb build records its exact command in `build.cmd` and exit code in
+`build.rc`; both output streams are saved in `compile.log`.
 
-**Without a scandef, `run.sh --regen` discovers the chains** (`--discover` forces
-this even when there is a scandef). Results go in `sim/meta/<netlist key>/`:
-1. `src/discover_cells.py` lists every flop of the netlist by its physical Q:
-   a leaf cell with a connected Q or QN, excluding the SRAM and pad macros.
-2. The bench, built with `+define+SCAN_DISCOVER` (`src/scan_discover.svh`), does
-   the following after phase A has measured the chains:
-   - It records every flop at reset.
-   - It enters hold-mode scan with reset held and flushes zeros.
-   - For each chain, it shifts one 1 in and watches which flop holds it at
-     each step.
-   - Random loads then settle any position that had more than one candidate.
-     Every position must end with exactly one flop.
-3. `src/discover_meta.py` writes `forte_top.scandef` (order, with `OUT Q|QN`
-   from the inversions seen) and `forte_top.scan_phase.txt`:
-   - A cell stores its bit inverted when its Q at reset is the complement of
-     its register's reset value from `scan_map.awk`'s table.
-   - Cells of a register with no reset value (`ReadDataMWReg`), or with an X at
-     reset, are not listed and get no correction. The summary counts them as
-     "not observed". Phases E, P and I check them by function.
-4. When a scandef or phase file is also given, they are compared: SAME or
-   DIFFERENT, as counts. The discovered ones are used.
+The campaign calls `run.sh`; direct timing runs get the same SDF preparation,
+warning policy, physical-cell handling and timing-violation checks. The
+campaign adds test coverage and orchestration, not a separate timing workaround.
 
-SDF builds use the pin bench's rules, so both benches judge an SDF the same way:
-- `hvl/pin/sdf_prep.sh`:
-  - unpacks a `.gz` SDF;
-  - checks for `TIMINGCHECK`;
-  - writes `RECREM` as `SETUPHOLD` when no cell model has a `$recrem` check.
-    Otherwise VCS silently drops those entries.
-- VCS flags `-negdelay +neg_tchk +define+NTC +define+RECREM`, with `+define+ARM_UD_*`
-  dropped.
-- `hvl/pin/sdf_msgs.sh` judges the annotation. It accepts only:
-  - `SDFCOM_UHICD` on wires into `forte_top` output ports;
-  - `SDFCOM_IWSBA` on INTERCONNECT through an assign;
-  - `SDFCOM_NIOD`, and only with `--ignore-neg-delay`.
+### Campaign stages
 
-  Each one is checked against its SDF line.
-- `src/timing_report.py` counts violations per check kind, bench phase and
-  register. It names no cells or pins.
-- `IGNORE_CELLS` stubs come from `hvl/pin/pin.sh ignored-cells`.
+| Stage | Full campaign | `--quick` |
+|---|---|---|
+| 1: preflight | Check paths/models, VCS, top module and SDF `TIMINGCHECK`. | Same. |
+| 2: discovery | Discover actual chains and logical phase, or reuse cache. | Same. |
+| 3: zero-delay | All phases on the PnR netlist; `BREAK_SE` and `BREAK_MAP` must fail. | A/M/B/C only; no negative controls. |
+| 4: timing, each corner | Dedicated S run with eight programs/40 cases, then the 11-job regression. | S with one program/five cases; no 11-job regression. |
+| 5: pin holds, each corner | Three programs × fast/gapped links × baseline/held, plus baseline/held IRQ runs: 14 simulations and 100 holds. | `basic_arith` only, both link profiles: four simulations and 32 holds; no IRQ test. |
 
-## Timing simulation
+Stage 5 programs are `basic_arith`, `sorting_algo` and `hold_state`. Each held
+program run inserts 16 holds at different execution positions and durations.
+The gapped profile adds 25% response gaps and seven-cycle read latency. IRQ
+runs add four holds and compare UART output as well as ordered link traffic.
+Program images can come from the committed prebuilt images when no compiler
+is available. Stage 5 output is redirected to `holds.log`, so a quiet terminal
+can mean it is building or simulating. Each program has a cycle timeout;
+`--quick` does not make each program simulation instantaneous.
 
-Timing mode is for the **post-P&R netlist and matching post-P&R SDF**, both
-under `/groups/ece427-group4/experiment2/pnr/pnrout` on the VM. Set their actual
-filenames in `paths.sh` as `PNR_NETLIST` and `SDF`; the runner does not guess.
-Synthesis and DFT insertion do not export SDF.
+Campaign options (`./postpnr_dft.sh --help` lists them):
 
-Provide `PNR_SCANDEF` and `PNR_LOGICAL_PHASE` matching the routed chains.
-They default to `forte_top.scandef` and `forte_top.scan_phase.txt` under
-`PNR_DIR`. P&R can reorder chains or rename cells, so synthesis metadata may
-be reused only after verifying that chain order, names and polarity are
-unchanged. Point these PNR variables explicitly at that verified metadata if
-it lives elsewhere. Regenerate the hookups from the post-route netlist.
-Missing PNR metadata is an error; synthesis metadata is never selected implicitly.
+| Option | Meaning |
+|---|---|
+| `--vm-paths FILE` | Paths/models file. |
+| `--corners min,max` | Comma-separated SDF entries; `typ` is also supported. Default: min,max. |
+| `--ignore-scandef` | Use discovery throughout, ignoring external scanDEF/phase files without comparison. |
+| `--func-period-ns N` | Global functional period on both benches; default 10 ns (100 MHz). Scan/hold stays 1000 ns (1 MHz). |
+| `--scan-si-pct P`, `--scan-so-pct P` | Full_tb scan SI launch and SO sample as percentages of a period; default 25/90. Require 0 < SI < SO < 100. |
+| `--ignore-neg-delay` | Permit NIOD annotation warnings, counted as not sign-off. |
+| `--quick` | Reduced campaign shown above. |
+| `--from N` | Start at stage 1–5; stage 2 is always checked, normally from cache. |
+| `--out NAME` | Write `results/NAME/` and `results/NAME.tgz`; refuse existing results. Default: timestamp. |
+| `-h`, `--help` | Print help without running tests. |
 
-Build products, logs and cached metadata are separate under `sim/timing/`.
-Run `--timing --regen` once for the post-route output set; later timing runs
-reuse it. Switching PNR input paths requires regeneration. Ordinary runs retain
-their synthesis cache under `sim/`.
+The campaign does not accept arbitrary `+SCAN_*` plusargs. Use the timing
+options above for coordinated experiments, or `run.sh` for individual tests.
+The pin hold bench does not shift scan data, so scan SI/SO phases apply only
+to full_tb; both benches share functional period and 1 MHz scan/hold timing.
 
 ```bash
-./run.sh --timing --regen
-# Focus on reset-free scan/restore during a running workload:
-./run.sh --timing +SCAN_PHASES=S
-# Explicit clock settings (ps): 10 MHz execution, 1 MHz scan/arming
-./run.sh --timing +SCAN_OP=both +FUNC_PERIOD_PS=100000 +SCAN_PERIOD_PS=1000000
+# 100 MHz, default 25% SI / 90% SO
+./postpnr_dft.sh --ignore-scandef --quick --func-period-ns 10 --out f100
+# 50 MHz; same relative scan timing and 1 MHz scan/hold clock
+./postpnr_dft.sh --ignore-scandef --quick --func-period-ns 20 --out f50
+# Restore the earlier 60% SI launch without changing functional/scan clocks
+./postpnr_dft.sh --ignore-scandef --quick --scan-si-pct 60 --scan-so-pct 90 --out si60
 ```
 
-- Timing mode annotates `tb_scan.dut` with VCS `-sdf`, enables specify blocks,
-  timing checks and negative timing checks (`+neg_tchk`), and retains notifiers.
-  Nonempty SDF with a TIMINGCHECK section is required. Known suppression flags
-  and the `FUNCTIONAL` library define are rejected.
-- Defaults: functional period 100 ns (10 MHz); scan/arming period 1000 ns
-  (1 MHz). Zero-delay mode uses 100 ns for both. The clock changes rate between
-  complete pulses when TM or SE selects scan/arming. Legacy capture in test mode
-  also uses the scan rate; this is not an at-speed capture test.
-- `+FUNC_PERIOD_PS` and `+SCAN_PERIOD_PS` set the periods. Scan input launches
-  20% into the falling-to-rising interval; output is sampled 80% into it.
-  `+SCAN_SETTLE_PS` sets the post-rising-edge wait before the next control change
-  or internal snapshot: 20000 ps in timing mode, 2000 ps otherwise.
-- Link input launch and forwarded-clock output sampling remain controlled by
-  `+FPGA_TCO_PS` (2000 ps) and `+FPGA_SAMPLE_PS` (5000 ps). These model the
-  off-chip FPGA's delays. Choose them and the settle wait from the actual pad,
-  clock-insertion and model delays. They must be below both clock half-periods.
-  A clean zero-delay run does not establish that these margins suit your SDF.
-- Timing-check violations and SDF annotation warnings/errors fail the runner,
-  even if the functional bench prints PASS. `sim/timing/timing_summary.log` points to
-  diagnostics in `compile.log` and `sim.log`; `+sdfverbose` keeps annotation
-  messages visible. Inspect VCS's annotation coverage: a TIMINGCHECK section
-  alone does not prove checks matched or were enabled by the library models.
-- The default watchdog is 10 s of simulated time in timing mode (1 s otherwise).
-  Increase `+SCAN_TIMEOUT_NS` for larger iteration counts or slower clocks.
+Use the same paths file and annotation options for comparisons. Later stages normally continue
+after test failures; preflight/discovery failures stop the campaign.
 
-SDF supplies cell/interconnect delays and setup/hold/recovery/removal constraints
-for the matching Verilog models. It needs timing-capable standard-cell, pad and
-SRAM models, not functional stubs. Check library defines and annotation coverage
-before trusting a pass. Do not disable timing checks or notifiers to hide Xs.
+### The 11 regression jobs
 
-`SDF_CORNER=min` selects the minimum entries in the SDF delay triplets; `max`
-selects maximum entries and is useful for setup checks. This does not select a
-new process/voltage/temperature library corner. Use appropriate fast/min-delay
-and slow/max-delay exports as well. Slowing the clock helps setup, but generally
-does not fix same-edge hold violations. Synthesis SDF lacks final routed
-interconnect and clock-tree skew. Use post-route SDF and scan-mode min-delay STA
-for physical hold qualification. Simulation only checks paths exercised by its
-stimulus; full_tb is not exhaustive timing signoff.
+Repeated baseline (five repetitions), PC load-only, D baseline capture,
+E PC capture, P registers, H fault injection, F reset recovery, full suite,
+R1000 randomized cases, I64 instruction sequences, and S with eight programs.
+The full suite includes R/I/S too, so some coverage intentionally repeats.
+The PC load-only diagnostic disables sentinels; other applicable jobs retain
+them. `regress.sh --unload-reset` instead runs nine protected/unprotected
+readout diagnostics; the campaign does not select that mode.
 
-The runner keeps timing checks enabled during reset, scan entry/exit and
-functional capture as well as shifting. Library models can condition individual
-checks on reset or scan mode: conventional reset-protected unload may disable
-some cell checks. Use phase S for reset-free shifting and inspect the models
-and annotation report before treating it as hold coverage. Recovery/removal or
-hold reports on those transitions need investigation too; the runner does not
-automatically waive startup violations.
+## Discovery and scan metadata
 
-## Phases
+Metadata describes the chains; it is not processor state. `sim/meta/<key>/`
+holds cached discovery builds, observations, generated scanDEF and logical
+phase. The key identifies the netlist by path, size and modification time;
+runner, testbench and discovery-generator changes also invalidate the cache.
+It is not a full content hash of every library or testbench input.
 
-| Phase | Stimulus and checked result |
+1. `src/discover_cells.py` generates probes for connected leaf Q/QN outputs,
+   excluding SRAM/pad models; explicit standard-cell model definitions take
+   precedence over overlapping exclusions.
+2. The discovery simulation measures lengths/inversions, records reset state,
+   shifts walking ones, prunes candidates with random loads, and distinguishes
+   input-sampling flops and off-chain twins. Every position must resolve.
+3. `src/discover_meta.py` writes the scanDEF and logical-phase file and can
+   compare them against supplied metadata. Instance names stay in generated
+   files; console summaries use counts.
+
+The scanDEF describes order and scan-path inversion. Logical phase describes
+physical-Q-to-RTL polarity: `0` means direct, `1` means inverted storage. QN
+usage alone does not establish RTL polarity. Discovery calibrates polarity
+against known reset values; unknown/unreset cells are counted as unobserved
+and receive no correction. This is not independent proof of their reset values.
+
+| `run.sh` option | Metadata behavior |
 |---|---|
-| A: transport | Measure eight chain lengths and inversion parity using zero/one stimulus; check repeating `0011` transport. |
-| M: mapping | Match discovered lengths and parity to the scandef; reject duplicate register-bit mappings and unknown classifications. |
-| B: baseline | Reset and run 200 clocks without memory responses; compare resettable bits and retain the resulting baseline. |
-| C: round trip | Shift random data through every chain and compare with length/inversion correction. |
-| D: capture | Load baseline, apply one capture edge, and compare every mapped scanned cell. |
-| E: PC | Load zero, ones, checkerboards, walking ones/zeros and random PC patterns; retain other cells at baseline. |
-| P: registers | Test individual data/ECC/sticky/MPP registers, using valid ECC codewords and coherent privilege copies. |
-| H: hardening | Inject single/double ECC faults, inconsistent privilege copies and reserved MPP; check repair or retained values and MSECFAULT flags. |
-| F: reset | Load ones, inverted baseline and random state; reset and compare all resettable scanned bits. |
-| R: randomized | Combine edge/random register patterns with valid, SEC, DED, parity-only and TMR cases; default 1000 iterations. |
-| I: instructions | Execute short RV64 sequences through the link agent; check scan-visible PCs, pipeline operands, CSRs, WFI endpoint and absence of unexpected memory writes; default 64 sequences. |
-| S: resumable hold | Run generated memory/arithmetic/CSR programs, interrupt with unload/restore, resume and compare against uninterrupted execution. |
+| `--regen` | Rebuild mapping/hookups from supplied metadata; discover first if no scanDEF exists. |
+| `--discover` | Discover/reuse cached chains, compare against supplied metadata, then use discovery. Comparison mismatch currently warns rather than fails. |
+| `--discover-only` | Discover/compare and stop before the normal test simulation. |
+| `--ignore-scandef` | Skip external metadata entirely; use discovery and regenerate mapping/hookups. |
 
-`SCAN_OP=both` (default) checks load/readback first, then independently
-resets/reloads and checks capture; failed loads block capture.
-`capture` omits the separate load/readback check. `load` omits capture. F substitutes reset for capture. I has no
-scan-loaded stimulus, so `load` explicitly skips it.
+Without `--ignore-scandef`, `forte_top.scandef` beside the netlist is also
+auto-detected. Phase lookup includes local `scan_phase.txt` and
+`forte_top.scan_phase.txt` beside the scanDEF. Missing phase entries default
+to no correction, not verified equivalence. Rebuild mappings after changing
+the netlist, scanDEF, phase file or generators.
 
-D/E/P/H/R reset independently before loading. Capture is aligned to the first
-functional edge after reset, relying on the IFU fetch-check interlock and inert
-controls. `ready=rvalid=0` alone does not guarantee a processor stall. Optional
-`+SCAN_SWEEP` runs longer retention experiments; mismatches still fail and the
-single-edge premise must not be generalized to them.
+The campaign always discovers in stage 2, but without `--ignore-scandef` its
+later ordinary runs can still select a supplied scanDEF. Use
+`--ignore-scandef` for discovery throughout. Some Innovus exports contain
+combinational scan-path elements that the current scanDEF parser counts as
+storage; discovery avoids that interpretation problem. A future parser fix
+must preserve intervening inversions, not simply drop arbitrary entries.
 
-**Conventional readout holds reset by default.** It shifts out the captured
-pre-reset values because scan has priority over functional reset in selected
-cells. Incoming bits destructively replace them; this is not resumable state
-capture. `+SCAN_UNLOAD_NO_RESET` explicitly selects unprotected legacy readout;
-`+SCAN_UNLOAD_RESET` selects protection. Phase S uses the separate reset-free
-hold protocol below.
+Check the measured cell count against synthesis/DFT reports. PC-only chains
+can pass transport tests while omitting pipeline/CSR coverage. The runner does
+not automatically prove the intended synthesis scope; `+define+EXPECTED_CELLS=N`
+can enforce a known expected total.
 
-R includes zero/ones, extremes, checkerboards and random patterns. Incomplete
-ECC mappings are explicitly excluded. Coverage reports describe sampled SEC
-bits and cases, not exhaustive fault coverage. The current decoder's
-parity-only behavior is characterized rather than assumed to repair.
+## Tests and controls
 
-I covers ADD/XOR/shifts/MUL, RANDINSTRFREQ changes, MSCRATCH and MPP WARL behavior
-with edge/random operands and varied link latency/gaps. It loads instructions
-into a defined 4 KiB window, executes to a controlled WFI pipeline endpoint,
-and compares selected scan-visible state. It is not a complete program loader
-or an independent ISA correctness oracle.
+A/M/B are prerequisites on normal runs; mapping failures can skip B and later
+semantic checks. Default remaining phases: `CDEPHFRIS`.
 
-## Phase S: hold, scan, restore and resume
+| Phase | What it tests |
+|---|---|
+| A | Eight chain lengths, inversion parity and repeating-pattern transport. |
+| M | Mapping lengths/parity, unique register-bit assignments and recognized classifications. |
+| B | Reset/startup baseline; compare resettable scanned bits after 200 functional clocks without external responses. |
+| C | Random scan round trips with length/inversion correction. |
+| D | Load baseline, apply one controlled capture edge, compare mapped scanned state. |
+| E | PC zero/ones, checkerboards, walking bits and random patterns. |
+| P | Selected register patterns, valid ECC codewords and coherent privilege copies. |
+| H | Inject single/double ECC faults, inconsistent privilege copies and reserved MPP; check repair/retention and fault flags. |
+| F | Reset recovery after loading ones, inverted baseline and random state. |
+| R | Mixed edge/random patterns and ECC/TMR faults; default 1,000 iterations. |
+| I | Short RV64 sequences through the link; check selected PC/pipeline/CSR results, WFI endpoint and unexpected writes; default 64 sequences. |
+| S | Interrupt running programs with hold/unload/restore/resume; compare against uninterrupted execution. |
 
-Hold is selected at entry: SE=1/TM=0 for three clocks, then SE=0/TM=1 for three
-clocks. Non-scan state must remain held while scan cells shift on SE=1 edges.
-Exit uses SE=TM=0 for three clocks; two are held and the last may resume.
-Legacy phases enter with SE low and preserve their functional capture edges.
+Useful `run.sh` controls:
 
-Each of eight default programs exercises integer arithmetic, multiply/divide,
-loads/stores across a 16 KiB data region, branches, CSR swaps and dummy
-insertion. It writes a register/CSR signature, fences, reports through tohost
-and reaches WFI. The uninterrupted reference records completion, signature,
-data memory, ordered external writes and final scan state.
+| Plusarg | Meaning |
+|---|---|
+| `+SCAN_PHASES=S` | Select phases after prerequisites. |
+| `+SCAN_OP=both` | Default: independent load/readback, then reset/reload/capture/readback checks. Failed loads block capture. |
+| `+SCAN_OP=load` / `capture` | Select only that operation. F substitutes reset for capture; I has no scan-loaded stimulus and skips in load-only mode. |
+| `+SCAN_CASE=text`, `+SCAN_REPEAT=N` | Filter applicable cases and repeat them; an empty executable selection fails. Quote arguments containing spaces. |
+| `+SCAN_RANDOM_ITERS=1000` | R iteration count. |
+| `+SCAN_EXEC_ITERS=64` | I sequence count. |
+| `+SCAN_RESUME_ITERS=8` | S program count, not shifts per session. Default eight programs × five cases = 40 cases. |
+| `+SCAN_RESUME_N=n1,n2,...` | Override S interruption positions, in functional cycles. |
+| `+SCAN_RESUME_BUDGET=N` | S execution budget. |
+| `+SCAN_NO_SENTINEL` | Disable baseline sentinels for focused debugging. |
+| `+SCAN_UNLOAD_NO_RESET` | Select unprotected conventional readout; protection is the default. |
+| `+SCAN_SWEEP` | Additional longer retention experiments; not selected by the campaign. |
+| `+SCAN_TRACE_CYCLES`, `+SCAN_TRACE_SHIFT` | Extra scan-cycle/shift progress diagnostics. |
+| `+SCAN_TIMEOUT_NS=N` | Watchdog: default 1 s simulated time, or 10 s with timing. |
 
-Per program, S executes:
+D/E/P/H/R reset independently before loading. Their single-capture expectation
+relies on the first-edge fetch interlock and inert controls. Holding external
+`ready/rvalid` low alone does not guarantee that the pipeline stalls.
 
-- Three full sessions at selected execution positions: drain/pause the link,
-  arm/enter hold, unload with zeros, reload the saved state, unload/compare it,
-  reload again, exit and resume. Both reload paths check the expected zeros.
-- One hold-only (`tm`) control with the same hold/shift duration but no shifts.
-- One link-pause (`ctl`) control with no test-mode/scan-enable activity.
+### Conventional readout versus resumable scan
 
-Default coverage is 40 cases: 24 full sessions, eight hold-only and eight pause
-controls. `+SCAN_RESUME_ITERS=n`, `+SCAN_RESUME_N=n1,n2,...` and
-`+SCAN_RESUME_BUDGET=n` control workload count, interruption positions and
-execution budget. **Reset is never asserted inside a resumable session.**
-The final reference/result readout is a separate protected, destructive scan.
+Conventional readout holds reset while shifting captured **pre-reset** values
+out. Selected scan cells prioritize shifting over functional reset; incoming
+bits destructively replace stored state. This is not a resumable session.
+Reset protection can also condition off some library timing checks.
 
-S also checks available internal observations: RF codewords, MSCRATCH/MTVEC/
-MEPC/MCAUSE/MTVAL, DFT permission, effective scan enable, and scan registers
-for hold-only cases. Changes are latched even if later restored. Functional
-entry and the first resume edge may legitimately change state. Missing required
-probes produce explicit partial coverage, not a qualified pass. Arming-pattern
-and clock-gate shared-value heuristics are diagnostic only.
+S runs eight generated arithmetic, memory and CSR programs by default. For
+each program it compares an uninterrupted reference against:
 
-For paused-link isolation, only a definite `1` on req/wr counts as an asserted
-handshake and fails. X/Z warns once per pin/value category per session and has
-separate sample counts; summaries show `isolation=WARN`. Warnings do not prove
-internal isolation. Agent errors, retention changes, permission loss, effective
-scan-enable violations and scan-data mismatches remain fatal.
+- Three full sessions: drain/pause link, arm hold, unload with zeros, restore,
+  unload/compare restored state, restore again, release hold and resume.
+- One hold-only control with the same duration but no shifting.
+- One link-pause-only control without test-mode/scan-enable activity.
 
-All 13 output bits have event-based Z diagnostics, including startup and
-control transitions. `OUTPUT Z SUMMARY` reports episodes per bit. These are
-warnings, not electrical measurements or proof of a sustained fault; a control
-change can be reported before combinational pad logic settles.
+Hold entry arms SE=1/TM=0 for three clocks, then selects SE=0/TM=1 and waits
+three clocks. Shifting uses SE=1 while held. Exit sets SE=TM=0 and waits three
+clocks; the last may resume execution. **No reset is asserted inside a
+resumable session.** Final result readout is separately reset-protected.
 
-## Regression and results
+Checks include completion, signature/data memory, ordered external writes,
+final scan state and available RF/CSR/DFT-control retention probes. Missing
+required probes produce partial coverage. Paused req/wr at definite `1` fails;
+X/Z warns and does not establish isolation. All 13 output bits have Z episode
+diagnostics. UART and input synchronizers continue during hold; MTIME/PLIC
+state is held. The pin bench's separate hold regression exercises execution
+and IRQ service without scan shifting/restoration.
 
-`./regress.sh --timing` runs the same jobs with SDF and saves timing summaries.
-`./regress.sh` runs 11 jobs: repeated baseline, E load-only, D capture, E/P/H/F,
-the full suite, R1000, I64 and S with eight programs. Sentinels are enabled
-by default. The PC load-only job intentionally exercises that explicit mode;
-other jobs use `SCAN_OP=both`. That load-only job disables sentinels so a capture
-failure cannot block the independent load diagnostic.
-`./regress.sh --unload-reset` runs nine directed comparisons: four matched
-protected/unprotected cases plus protected hardening readout. Runs continue
-after failures and execute sequentially because they share `sim/`.
+## Timing and annotation
 
-Current logs are `sim/run.log`, `compile.log`, `sim.log` and `pin_trace.log`
-under `sim/`; timing runs keep the corresponding files under `sim/timing/`.
-Archives and `summary.tsv` are in `regressions/<timestamp>_<pid>/`. Standalone
-runs require `DFT TB PASS`; explicit skips are labeled partial coverage. The
-regression returns 0 for all passes, 1 for any failure, and 2 for partial-only
-coverage. A warning-only pad observation does not make coverage partial.
+SDF adds cell/wire delays and timing-check limits to matching netlist/library
+models. It does not load the PnR SDC into the testbench, set tester timing,
+or change clock frequency. Timing checks stay enabled through reset, hold
+entry/exit, capture and shifting, subject to the models' own conditions.
 
-The cell order comes from the scandef, so round trips alone cannot establish
-semantic mapping independently. Unreset bits are excluded from reset-value
-comparisons. Matching X values does not establish known architectural state.
-S compares observable completion/state, not every instruction retirement.
-Timer/IRQ boundaries, short asynchronous pulses, active UART, MMU/atomic cases
-and Linux scan/resume need additional directed qualification. UART and input
-synchronizers continue running during hold; MTIME and PLIC state are held.
-Counters, scrubbers and disabled processor features need separate qualification
-if enabled. Mapped timing simulation requires the VM. Physical timing signoff and ATPG
-coverage remain separate tasks; a full_tb pass does not establish them.
+| Setting | Zero-delay | `--timing` |
+|---|---|---|
+| Functional clock | 10 ns / 100 MHz | 10 ns / 100 MHz |
+| Scan/arming clock | 1,000 ns / 1 MHz | 1,000 ns / 1 MHz |
+| Scan post-rising-edge settle | 2 ns | 20 ns |
+| Functional post-rising-edge settle | 0.5 ns | 0.5 ns |
+
+The clock uses the scan period when TM or SE is high, changing between complete
+pulses. The 100 MHz default is an experiment setting; the synthesis target
+is still 4 ns/250 MHz. Neither SDC nor PnR Tcl is read automatically. Legacy capture in test mode still uses
+the scan period; this is not at-speed scan capture. Override periods with
+`+FUNC_PERIOD_PS`/`+SCAN_PERIOD_PS`, and post-edge waits with
+`+FUNC_SETTLE_PS`/`+SCAN_SETTLE_PS`. Each wait must end before the next
+cycle's selected SI launch. `+CLK_PS` is also accepted as a functional-period
+alias on both benches. Explicit `FUNC_PERIOD_PS` takes precedence.
+
+In steady shifting, `cycle()` drives SI at **0.25T after the previous
+rising edge**, samples SO at **0.9T**, then shifts at **1.0T** by default.
+At 1 MHz these are 250 ns, 900 ns and 1,000 ns. Override the percentages with
+`+SCAN_SI_PCT` and `+SCAN_SO_PCT` in `run.sh`, or the campaign options above.
+The relative schedule scales with scan period, independently of functional
+frequency. The clock retains both half-periods until the next rising edge,
+including mode transitions. Post-edge settle does not set the SO sample time.
+
+Both benches default functional link launch to 37.5% of the functional period
+and sampling to 62.5%, referenced to core_clk. At 10 ns these are 3.75 ns and
+6.25 ns; at 4 ns they are 1.5 ns and 2.5 ns. Explicit `+FPGA_TCO_PS`,
+`+FPGA_SAMPLE_PS` and `+FPGA_SAMPLE_REF=core|clk_out` override these defaults.
+This preserves the experimental phase relationship as frequency changes; it
+is not automatic enforcement of the synthesis SDC's absolute I/O limits.
+The shared agent module is unchanged; each bench configures its own instance.
+
+The campaign forwards the selected functional period to stage 5 through
+`HOLD_FUNC_PERIOD_PS`. Direct hold-regression runs also default to 100 MHz.
+The pin bench switches to 1 MHz while test_mode or scan_en is high, including
+hold-only sessions; these sessions still do not unload/restore scan state.
+Full_tb's 0.5 ns functional settling wait is an observation margin, not a value
+derived from clock insertion. Qualify snapshots against the annotated
+waveforms if timing-dependent mismatches appear.
+
+Both benches use `hvl/pin/sdf_prep.sh`: decompress, require a `TIMINGCHECK`
+section, and optionally rewrite RECREM to SETUPHOLD in a copy when no supplied
+model file contains `$recrem`. Original values/edges/line numbers are retained;
+the original SDF is untouched. This is a model-compatibility workaround, not a
+missing-constraint repair. `SDF_RECREM=keep` disables it; `rewrite` forces it.
+Its cache tracks SDF path/size/mtime and that option, not model changes.
+
+Timing builds retain specify checks/notifiers, enable negative timing support,
+and drop `ARM_UD_*` unit-delay defines. `sdf_msgs.sh` applies these shared rules:
+
+| Annotation warning | Policy |
+|---|---|
+| UHICD | Accept only verified wires into top-level output ports. Their delay is not annotated; full_tb does not automatically compensate the scan sampler. |
+| IWSBA | Accept verified INTERCONNECT-through-assign entries; VCS still annotates them. |
+| NIOD | Reject unless `--ignore-neg-delay`; count and mark not sign-off. |
+| NTCSIS | Temporarily tolerate only missing Setup on cache SRAM models. Count in summaries, preserve warnings on cached builds, and mark SRAM setup annotation incomplete/not sign-off. |
+| Other cases/errors | Fail; aborted or unacceptable annotation summaries also fail. |
+
+`timing_summary.log` reports annotation status and runtime violations. Actual
+setup/hold/recovery/removal/pulse-width/period violations fail even if the bench
+prints PASS. Zero violations with no simulation verdict is not a timing pass.
+A TIMINGCHECK section alone does not establish complete annotation; VCS
+`-diag=sdf:verbose` can help identify unannotated model checks.
+
+Min/max select SDF triplet entries, not new process/voltage/temperature libraries.
+Verify the export views. Slower clocks ease setup pressure but generally do not
+fix same-edge hold races. A 100 MHz pass does not qualify the 250 MHz synthesis target. Changing
+external scan launch/sample timing does not fix internal SRAM or pipeline
+hold/reset checks; inspect the affected pins, events and limits first. Physical timing qualification still needs scan-mode
+STA and suitable corners; simulation covers only exercised transitions.
+
+## Results and troubleshooting
+
+Paths below are relative to the repository root. `--out` names only the campaign
+results; child regressions retain their own timestamped directories.
+
+| Location | Purpose and main files |
+|---|---|
+| `synth/scripts/full_tb/results/<name>/` | Campaign `SUMMARY` and `console.log`; stage logs `preflight.log`, `discover.log`, `zero_delay.log`, `zero_delay.sim.log`, `control_BREAK_*.log`, `timing_<corner>_S.log`, saved S timing summaries, `timing_<corner>_regress.log`, `holds.log`. Only executed stages have logs. |
+| `synth/scripts/full_tb/sim/` | Reused zero-delay build/logs: `build.cmd`, `build.rc`, `run.log`, `compile.log`, `sim.log`, `pin_trace.log`, generated mappings/hookups. |
+| `synth/scripts/full_tb/sim/timing_<corner>/` | Reused timing build/logs, plus `compile.full.log` for incremental annotation review and `timing_summary.log`. Later jobs overwrite working logs. |
+| `synth/scripts/full_tb/sim/meta/<key>/` | Discovery `build.out`, `compile.log`, `discover.log`, `discover_meta.out`, observations/probes and discovered metadata. Also shared decompression/physical-stub caches under `sim/meta/`. |
+| `synth/scripts/full_tb/regressions/<stamp>_<pid>_timing_<corner>/` | `summary.tsv`; per-job `command.sh`, `console.log`, copied working logs and `phases.txt`; `preexisting/` saves preceding working logs. Zero-delay regressions omit the timing suffix. |
+| `sim/pin/hold_regress/<stamp>_<pid>_vcs_gate/` | Hold `SUMMARY`, `regress.log`, `build_<corner>.log`, per-program/profile/corner baseline/held/compare logs, raw sim/trace copies and IRQ/UART comparisons. |
+| Same hold directory, `runs/<corner>/<run>/` | Individual `sim.log`, transaction `pin_trace.log`, `uart.log`, compressed per-cycle trace, `RESULT`, `TCHK_COUNT`, violation details when present, program image/script. Older scripts used shared `sim/pin/runs/` directories. |
+| `sim/pin/build/vcs_gate_sdf<corner>/` | Shared pin-bench compiler logs/executables and cached annotation records. `sim/pin/sdf/` holds prepared SDF copies. |
+
+`run.log`/stage console logs explain runner activity; `compile.log` explains
+build/annotation problems; `sim.log` contains raw simulation errors;
+`pin_trace.log` contains transactions, not compiler diagnostics.
+
+**`results/<name>.tgz` archives only that campaign directory.** It does not
+collect all discovery, child-regression, pin-run or shared-build logs. Preserve
+those directories too when investigating a failure. Raw logs can contain
+protected paths, instance names and timing values; keep them on approved systems.
+
+Start with `SUMMARY`, follow its failed stage to the stage log, then inspect
+that runner's detailed directory. During stage 5, follow `holds.log` to its
+`Results:` directory and check `regress.log` and the active build/run log.
+Do not run concurrent campaigns in one checkout: full_tb and pin builds remain
+shared even though hold-run directories are isolated.
+
+A standalone `run.sh` can return success for `PASS (partial coverage: ...)`;
+the campaign's standalone stages also accept it. The 11-job regression instead
+returns 2 for partial-only coverage, 1 for failures and 0 for complete passes.
+Inspect skips and warnings, not just the top-level PASS count. Negative-control
+jobs currently accept any nonzero exit, so check that they failed for the
+intended injected fault rather than a build/license error.
+
+## Coverage limits and remaining work
+
+- Resolve SRAM missing-Setup annotation and remove the temporary NTCSIS
+  exception after confirming the matching SDF/model checks.
+- Qualify scan SI/SO schedules and functional frequencies on the routed
+  netlist; add real tester/board margins and I/O timing windows.
+- Support combinational elements in Innovus scanDEF exports correctly and
+  strengthen supplied-versus-discovered metadata mismatch handling.
+- Qualify timer/IRQ boundaries during actual scan/restore, asynchronous pulses,
+  UART traffic, MMU/atomic behavior and enabled optional processor features.
+  Hold-only IRQ tests do not cover all of these.
+- Linux scan/restore and independent instruction-retirement checking are not
+  implemented here. Phase I is a directed instruction check; S compares final
+  state and external behavior against another execution of the same netlist.
+  Neither is an independent ISA oracle or exhaustive ATPG coverage.
+
+## SRAM timing investigation
+
+A functional PASS does not override timing failures. Compare raw violation
+messages: setup versus hold half, affected data/control/reset pin, event times,
+limits and first occurrence. Reports during reset/startup need investigation
+separately from functional execution and scan shifting. Phase buckets in the
+summary are leads; confirm timestamp units in raw logs before relying on them.
+
+Run counts-only diagnostics on the VM, using original and prepared SDF paths:
+
+```bash
+python3 src/sdf_sram_report.py \
+  --sdf /path/to/original.sdf --sdf /path/to/prepared.recrem.sdf \
+  --model /path/to/sram_model.v > results/sram_sdf_report.txt
+```
+
+Repeat `--model` for each actual SRAM model file (expanded files, not folders).
+The report shows setup/hold check counts, missing min/typ/max slots and raw
+model check counts. It prints no cell/pin names or timing values. Model counts
+include inactive preprocessor branches; they do not establish what VCS compiled.
+Compare against the warning-free old SDF with the same model files. Missing
+setup in the export, an empty setup half of SETUPHOLD, and a model-condition
+mismatch require different fixes; do not invent zero limits to silence warnings.
+
+For annotation diagnostics, append `+warn=all` and `-diag=sdf:verbose` to
+`VCS_FLAGS` in a separate diagnostic paths file and use a fresh build. This
+re-enables suppressed CFTC messages and produces `sdfAnnotateInfo`. Keep
+licensed SDF/model/library/netlist contents on the VM. Useful investigation
+files are each corner's `sim.log`, `compile.full.log`, `build.cmd`,
+`timing_summary.log`, `sdfAnnotateInfo` when available, and the stage-5 hold
+regression's build/base/held/compare logs. The campaign tarball alone omits
+some of these. Share only logs/reports allowed by the project's NDA.

@@ -19,13 +19,17 @@ thing at its pins.
 | Command interface | `pin_tb.sv` | the script language below |
 | Per-cycle pin trace, pad output windows, `clk_out` | `pin_cycle_trace.sv` | every port every cycle after reset (`pin_cycle.log.gz`); SDC output-delay windows; `clk_out` insertion delay |
 
-**Clocking**, as on the board: `core_clk` (100 MHz) comes from the bench and
-`forte_top` ties `link_clk` to it.  Bench outputs launch `FPGA_TCO_PS` (2 ns)
-after the `core_clk` posedge; chip outputs are sampled `FPGA_SAMPLE_PS` (5 ns)
-after the `clk_out` posedge, so an SDF run's clock insertion delay is tracked
-the way the FPGA tracks it.  `+FPGA_SAMPLE_REF=core` samples after the
-`core_clk` posedge instead -- the reference the SDC's `set_output_delay` uses;
-the post-PnR flow (`postpnr/`) sets every one of these from the PnR SDC.
+**Clocking:** functional `core_clk` defaults to 10 ns (100 MHz), and
+`forte_top` ties `link_clk` to it. `+FUNC_PERIOD_PS` or `+CLK_PS` changes the
+functional period. When `test_mode` or `scan_en` is high, the clock uses
+`+SCAN_PERIOD_PS` (default 1,000,000 ps, 1 MHz), changing only at complete
+cycle boundaries. Functional link launch/sample defaults scale with the
+functional period: 37.5%/62.5% (3.75/6.25 ns at 100 MHz), referenced to
+`core_clk`. Explicit `+FPGA_TCO_PS`, `+FPGA_SAMPLE_PS` and
+`+FPGA_SAMPLE_REF=core|clk_out` override them. The forwarded-clock option
+tracks the chip's insertion delay. Scaled defaults support frequency
+experiments; they do not automatically apply an external SDC. The separate
+post-PnR flow can supply explicit SDC-derived settings.
 
 **4-state.**  Every earlier test ran 2-state.  Here the chip's flops start X,
 unwritten memory can read back X (`mem_policy x`), `io_in` can carry X between
@@ -99,7 +103,8 @@ run directory, `$REPO` the checkout.  One command per line, `#` comments:
 
 `+FPGA_TCO_PS` `+FPGA_SAMPLE_PS` `+FPGA_RD_LAT` `+FPGA_GAP_PCT` `+FPGA_SEED`
 `+FPGA_MEM=x|zero|rand` `+FPGA_IO_IDLE=0|x|z` `+FPGA_X_IN_RESET` `+FPGA_WDOG` `+UART_DIV`
-`+UART_PRESCALE` `+UART_TX_GAP` `+UART_QUIET` `+MAX_ERRORS` `+TIMEOUT` `+CLK_PS`.
+`+UART_PRESCALE` `+UART_TX_GAP` `+UART_QUIET` `+MAX_ERRORS` `+TIMEOUT`
+`+CLK_PS` `+FUNC_PERIOD_PS` `+SCAN_PERIOD_PS`.
 Hold controls: `+DFT_QUIET_TIMEOUT=<cycles>`, `+DFT_HOLD_SE=0|1` (default 0;
 1 exercises asserted scan enable while RTL is frozen, without inserted chains).
 `+FPGA_MUTATE=1..3` breaks the bench on purpose (self-test only).

@@ -5,6 +5,7 @@
 #   synth/scripts/full_tb/postpnr_dft.sh [--vm-paths FILE] [--corners min,max]
 #                                        [--ignore-neg-delay] [--quick] [--from N]
 #                                        [--out NAME]
+#                                        [--ignore-scandef]
 # vm_paths: --vm-paths, else $VM_PATHS, else vm_paths.sh beside the checkout
 # (<repo>/../vm_paths.sh), else hvl/pin/vm_paths.sh.
 #
@@ -18,7 +19,7 @@
 #                 wrong discovery or logic problem from a timing problem.
 #   4 timing      per corner: full_tb --timing, phase S first (hold, scan out,
 #                 scan in, resume, compare: 40 cases), then regress.sh --timing
-#                 (11 jobs).  Functional clock 10 MHz, scan 1 MHz (full_tb's
+#                 (11 jobs).  Functional clock 100 MHz, scan 1 MHz (full_tb's
 #                 timing defaults; FUNC_PERIOD_PS / SCAN_PERIOD_PS to change).
 #   5 holds       per corner: the pin bench's DFT hold regression on the netlist
 #                 with the SDF (hvl/pin/hold_regress.sh, SIM=vcs DUT=gate).
@@ -49,6 +50,15 @@ Options:
   --ignore-neg-delay   Count negative IOPATH delay messages (SDFCOM_NIOD)
                        without failing on them. Default: fail on them.
                        Timing-check violations still fail. Not sign-off.
+  --ignore-scandef     Ignore supplied/auto-detected scandef and phase files
+                       throughout full_tb tests. Use discovery metadata;
+                       cached discovery is reused. No reference comparison.
+  --func-period-ns N   Functional period on both benches (default: 10 ns,
+                       100 MHz). Scan/hold stays at 1000 ns (1 MHz).
+  --scan-si-pct P      SI launch as percent of scan period (default: 25).
+  --scan-so-pct P      SO sample as percent of scan period (default: 90).
+                       Require 0 < SI < SO < 100. These affect full_tb only;
+                       the pin hold bench does not shift or sample scan data.
   --quick             Reduced setup check: A/M/B/C without negative controls;
                        one phase-S workload per corner; basic_arith hold
                        tests only. Skips the 11-job regression and IRQ test.
@@ -71,6 +81,7 @@ Examples (from the repository root):
   synth/scripts/full_tb/postpnr_dft.sh --quick --corners min
   synth/scripts/full_tb/postpnr_dft.sh --from 4 --corners min,max
   synth/scripts/full_tb/postpnr_dft.sh --quick --out full_scope_quick
+  synth/scripts/full_tb/postpnr_dft.sh --quick --func-period-ns 20 --scan-si-pct 60 --out f50_si60
 
 Results: synth/scripts/full_tb/results/<timestamp>/ and <timestamp>.tgz.
 Configure netlist, SDF and library files in vm_paths.sh. This driver does not
@@ -84,12 +95,22 @@ VMP="${VM_PATHS:-}"
 if [ -z "$VMP" ]; then
   VMP="$(cd "$R/.." && pwd)/vm_paths.sh"; [ -f "$VMP" ] || VMP="$R/hvl/pin/vm_paths.sh"
 fi
-CORNERS="min,max" NIOD=0 QUICK=0 FROM=1 OUT_NAME=""
+CORNERS="min,max" NIOD=0 QUICK=0 FROM=1 OUT_NAME="" IGNORE_SCANDEF=0
+FUNC_NS=10 SI_PCT=25 SO_PCT=90
 while [ $# -gt 0 ]; do
   case "$1" in
     --vm-paths) VMP="$2"; shift ;;
     --corners) CORNERS="$2"; shift ;;
     --ignore-neg-delay) NIOD=1 ;;
+    --ignore-scandef) IGNORE_SCANDEF=1 ;;
+    --func-period-ns|--scan-si-pct|--scan-so-pct)
+      [ $# -ge 2 ] || { echo "$1 needs a value" >&2; exit 2; }
+      case "$1" in
+        --func-period-ns) FUNC_NS="$2" ;;
+        --scan-si-pct) SI_PCT="$2" ;;
+        --scan-so-pct) SO_PCT="$2" ;;
+      esac
+      shift ;;
     --quick) QUICK=1 ;;
     --from) FROM="$2"; shift ;;
     --out)
@@ -103,6 +124,14 @@ while [ $# -gt 0 ]; do
   esac
   shift
 done
+FUNC_PS=$(awk -v ns="$FUNC_NS" 'BEGIN {
+  if (ns !~ /^[0-9]+([.][0-9][0-9]?[0-9]?)?$/ || ns < 0.01) exit 1;
+  printf "%.0f", ns * 1000;
+}') || { echo "--func-period-ns must be >= 0.01 ns with at most three decimal places" >&2; exit 2; }
+awk -v si="$SI_PCT" -v so="$SO_PCT" 'BEGIN {
+  numeric="^[0-9]+([.][0-9]+)?$";
+  exit !(si ~ numeric && so ~ numeric && si > 0 && si < so && so < 100)
+}' || { echo "require numeric 0 < --scan-si-pct < --scan-so-pct < 100" >&2; exit 2; }
 STAMP="$(date +%Y%m%d_%H%M%S)"
 OUT_NAME="${OUT_NAME:-$STAMP}"
 OUT="$D/results/$OUT_NAME"
@@ -121,8 +150,13 @@ row() {   # row <PASS|FAIL> <text>
 }
 NOTE=""; [ $NIOD = 1 ] && NOTE=" (--ignore-neg-delay: not sign-off)"
 RUNOPT=(--vm-paths "$VMP"); [ $NIOD = 1 ] && RUNOPT+=(--ignore-neg-delay)
+[ $IGNORE_SCANDEF = 1 ] && RUNOPT+=(--ignore-scandef)
+TIMINGOPT=(+FUNC_PERIOD_PS="$FUNC_PS" +SCAN_PERIOD_PS=1000000 +SCAN_SI_PCT="$SI_PCT" +SCAN_SO_PCT="$SO_PCT")
+RUNOPT+=("${TIMINGOPT[@]}")
 IFS=, read -r -a CORNER_LIST <<<"$CORNERS"
 log "postpnr_dft: $STAMP  vm_paths=$VMP  corners=${CORNERS}${NOTE}$([ $QUICK = 1 ] && echo '  QUICK')"
+[ $IGNORE_SCANDEF = 1 ] && log "metadata: discovery only; external scandef/phase files ignored"
+log "tester timing: functional=${FUNC_NS} ns scan=1000 ns SI=${SI_PCT}%T SO=${SO_PCT}%T; functional link launch=37.5%T sample=62.5%T"
 [ -f "$R/.git/HEAD" ] || [ -f "$R/.git" ] && log "revision: $(git -C "$R" rev-parse --short HEAD 2>/dev/null)$(git -C "$R" diff --quiet 2>/dev/null || echo ' (modified)')"
 finish() {
   log "TOTAL: $pass pass, $fail fail${NOTE}"
@@ -203,6 +237,8 @@ if [ "$FROM" -le 4 ]; then
     if [ $QUICK = 0 ]; then
       rg="$OUT/timing_${c}_regress.log"
       ropt=(--timing --corner "$c" --vm-paths "$VMP"); [ $NIOD = 1 ] && ropt+=(--ignore-neg-delay)
+      [ $IGNORE_SCANDEF = 1 ] && ropt+=(--ignore-scandef)
+      ropt+=("${TIMINGOPT[@]}")
       bash "$D/regress.sh" "${ropt[@]}" > "$rg" 2>&1
       rc=$?
       res=$(grep -m1 -oE '^PASS=[0-9]+ FAIL=[0-9]+ PARTIAL=[0-9]+' "$rg")
@@ -210,6 +246,7 @@ if [ "$FROM" -le 4 ]; then
       d=$(grep -m1 -oE 'Results: .*' "$rg" | cut -d' ' -f2)
       [ -n "$d" ] && [ -f "$d/summary.tsv" ] && awk -F'\t' 'NR>1 {printf "      %-7s %s: %s\n", $2, $1, $5}' "$d/summary.tsv" | tee -a "$SUM" >/dev/null
       [ -n "$d" ] && for f in "$d"/*/timing_summary.log; do
+        [ -f "$f" ] && awk -v job="$(basename "$(dirname "$f")")" '/^ANNOTATION: WARNING:.*SDFCOM_NTCSIS/ {print "      " job ": " $0}' "$f" | tee -a "$SUM" >/dev/null
         [ -f "$f" ] && n=$(grep -m1 -oE 'TIMING VIOLATIONS: [0-9]+' "$f") && [ "${n##* }" != 0 ] && echo "      $(basename "$(dirname "$f")"): $n" | tee -a "$SUM" >/dev/null
       done
     fi
@@ -219,7 +256,7 @@ fi
 # ---- 5 holds ---------------------------------------------------------------------------
 if [ "$FROM" -le 5 ]; then
   hl="$OUT/holds.log"
-  env SIM=vcs DUT=gate PIN_VM_PATHS="$VMP" HOLD_CORNERS="${CORNER_LIST[*]}" HOLD_IGNORE_NIOD=$NIOD \
+  env SIM=vcs DUT=gate PIN_VM_PATHS="$VMP" HOLD_CORNERS="${CORNER_LIST[*]}" HOLD_IGNORE_NIOD=$NIOD HOLD_FUNC_PERIOD_PS="$FUNC_PS" \
       $([ $QUICK = 1 ] && echo HOLD_PROGRAMS=testcode/baremetal/basic_arith.c HOLD_IRQ=0) \
       bash "$R/hvl/pin/hold_regress.sh" > "$hl" 2>&1
   rc=$?

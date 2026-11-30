@@ -18,6 +18,8 @@
 #                      even when a scandef is given: that scandef and phase file
 #                      are then only compared with what was found (counts)
 #   --discover-only    discover (as --regen would) and stop
+#   --ignore-scandef   ignore supplied/auto-detected scandef and phase files;
+#                      use cached discovery (or discover once) and regenerate
 #   --timing           SDF timing simulation of the netlist the SDF belongs to
 #   --corner min|typ|max   SDF triplet entry (default: SDF_CORNER, else min);
 #                      each corner builds in sim/timing_<corner>/
@@ -112,6 +114,7 @@ TIMING=0
 DISCOVER=0
 DISCOVER_ONLY=0
 IGNORE_NIOD=0
+IGNORE_SCANDEF=0
 CORNER=""
 want=""
 for arg in "$@"; do
@@ -128,6 +131,7 @@ for arg in "$@"; do
             --timing) TIMING=1 ;;
             --discover) DISCOVER=1; REGENERATE=1 ;;
             --discover-only) DISCOVER_ONLY=1; REGENERATE=1 ;;
+            --ignore-scandef) IGNORE_SCANDEF=1; DISCOVER=1; REGENERATE=1 ;;
             --ignore-neg-delay) IGNORE_NIOD=1 ;;
             --corner) want=CORNER ;;
             --corner=*) CORNER=${arg#--corner=} ;;
@@ -228,9 +232,7 @@ pdk=$(model_files PDK_FIRST optional); PDKS=(); [ -z "$pdk" ] || mapfile -t PDKS
 pads=$(model_files PAD_MODELS);      mapfile -t PADS  <<< "$pads"
 srams=$(model_files SRAM_MODELS);    mapfile -t SRAMS <<< "$srams"
 cells=$(model_files STDCELL_MODELS); mapfile -t CELLS <<< "$cells"
-if ! declare -p VCS_FLAGS &>/dev/null; then
-    VCS_FLAGS=(+define+ARM_UD_MODEL -debug_acc+all -kdb -j4)
-fi
+if ! declare -p VCS_FLAGS &>/dev/null; then VCS_FLAGS=(); fi
 FLAGS=()
 flags=$(set -f; entries VCS_FLAGS)
 [ -z "$flags" ] || mapfile -t FLAGS <<< "$flags"
@@ -300,6 +302,10 @@ NETLIST=$(unzip_netlist "$(realpath "$NETLIST")")
 grep -qE '^[[:space:]]*module[[:space:]]+forte_top([^[:alnum:]_]|$)' "$NETLIST" \
     || die "no forte_top module in $NETLIST (it needs the pad ring, not just forte_chip)"
 # A scandef written with the netlist, when there is one beside it.
+if (( IGNORE_SCANDEF )); then
+    EXPLICIT_SCANDEF="" EXPLICIT_PHASE=""
+    echo "run.sh: ignoring external scandef/phase files; using discovery metadata"
+else
 if [[ -z "$EXPLICIT_SCANDEF" && -f "$(dirname "$NETLIST")/forte_top.scandef" ]]; then
     EXPLICIT_SCANDEF="$(dirname "$NETLIST")/forte_top.scandef"
 fi
@@ -311,42 +317,53 @@ if [[ -n "$EXPLICIT_SCANDEF" && -z "$EXPLICIT_PHASE" ]]; then
 fi
 [[ -z "$EXPLICIT_SCANDEF" ]] || EXPLICIT_SCANDEF=$(realpath "$EXPLICIT_SCANDEF")
 [[ -z "$EXPLICIT_PHASE" ]] || EXPLICIT_PHASE=$(realpath "$EXPLICIT_PHASE")
+fi
 
 if ! command -v vcs >/dev/null; then
     if type module &>/dev/null; then module load Synopsys_x86-64; fi
     command -v vcs >/dev/null || die "vcs not found; load the simulator environment first"
 fi
 
-# Each file once (the variables may name the same folder).  A file that is also
-# in STDCELL_MODELS stays a -v library: compiling a whole cell library as
-# sources is slow, and fails on any cell defined twice.
-declare -A seen=()
+# Match pin.sh gate_sources/pdk_first: preserve model-list order and overlap.
+# Do not silently move PDK_FIRST files into -v libraries: their primitives and
+# preprocessor definitions may be needed while compiling pad/SRAM models.
 LIBS=()
-for f in "${CELLS[@]}"; do
-    [ -n "${seen[$f]-}" ] || { seen[$f]=1; LIBS+=(-v "$f"); }
-done
-SRCS=()
-for f in "${PDKS[@]}" "${PADS[@]}" "${SRAMS[@]}"; do
-    [ -n "${seen[$f]-}" ] || { seen[$f]=1; SRCS+=("$f"); }
+for f in "${CELLS[@]}"; do LIBS+=(-v "$f"); done
+SRCS=("${PDKS[@]}" "${PADS[@]}" "${SRAMS[@]}")
+INCS=()
+RTL_ROOT=${PIN_RTL_ROOT:-$REPO_DIR}
+for d in pkg hdl hdl/core hdl/core/ifu/bpred third_party/cvw/config/rv64gc; do
+    [ ! -d "$RTL_ROOT/$d" ] || INCS+=("+incdir+$RTL_ROOT/$d")
 done
 # IGNORE_CELLS (vm_paths.sh): physical-only cells (fill, decap, tap) get empty
 # modules, made by hvl/pin/pin.sh so both benches treat them alike.
+IGNORED_SRCS=()
 if declare -p IGNORE_CELLS &>/dev/null && [ ${#IGNORE_CELLS[@]} -gt 0 ]; then
     ign=$(SIM=vcs DUT=gate PIN_VM_PATHS="$PATHS_FILE" PIN_NETLIST="$NETLIST" PIN_SDF="" \
           PIN_BUILD="$SIM_ROOT/meta/ignored" bash "$REPO_DIR/hvl/pin/pin.sh" ignored-cells) \
         || die "IGNORE_CELLS: hvl/pin/pin.sh ignored-cells failed"
-    [ -z "$ign" ] || SRCS+=("$ign")
+    [ -z "$ign" ] || IGNORED_SRCS+=("$ign")
 fi
 
 # vcs_build <dir> <extra args...>: tb_scan on $NETLIST into <dir>/simv_scan.
 vcs_build() {
     local dir="$1"; shift
-    ( cd "$dir" && vcs -full64 -sverilog -timescale=1ns/1ps -l compile.log \
-        "$@" ${FLAGS[@]+"${FLAGS[@]}"} \
-        "${COMPILE_ARGS[@]}" \
-        "+incdir+$dir" "+incdir+$SRC_DIR" \
-        "${SRCS[@]}" "$LINK_PKG" "$LINK_AGENT" "$SRC_DIR/tb_scan.sv" "$NETLIST" "${LIBS[@]}" \
-        -Mdir=csrc -top tb_scan -o simv_scan )
+    local rc
+    local cmd=(vcs -full64 -sverilog -licqueue -lca -suppress=LCA_FEATURES_ENABLED
+        -timescale=1ns/1ps -assert svaext +lint=TFIPC-L
+        "$@" "${FLAGS[@]}" "${COMPILE_ARGS[@]}"
+        "${INCS[@]}" "+incdir+$dir" "+incdir+$SRC_DIR" +define+PIN_TB_GATE
+        "${SRCS[@]}" "$LINK_PKG" "${IGNORED_SRCS[@]}" "$NETLIST"
+        "$LINK_AGENT" "$SRC_DIR/tb_scan.sv" "${LIBS[@]}"
+        -Mdir=csrc -top tb_scan -o simv_scan)
+    ( cd "$dir"
+      # Like pin.sh, retain the complete command and both VCS output streams.
+      { printf '# compile command (full_tb)\n'; printf '%q ' "${cmd[@]}"; printf '\n\n'; } > build.cmd
+      { if "${cmd[@]}" 2>&1; then echo 0 > build.rc; else echo $? > build.rc; fi; } \
+          | cat build.cmd - | tee compile.log
+      rc=$(cat build.rc)
+      if grep -q "design hasn't changed and need not be recompiled" compile.log && [ -x simv_scan ]; then rc=0; fi
+      [ "$rc" = 0 ] && [ -x simv_scan ] )
 }
 
 # ---- discovery: the chains from the netlist itself (no scandef) ----------------------
@@ -357,7 +374,7 @@ discover() {
     meta="$SIM_ROOT/meta/$key"
     mkdir -p "$meta"
     local srcs_key
-    srcs_key=$(cat "$SRC_DIR/scan_discover.svh" "$SRC_DIR/discover_cells.py" "$SRC_DIR/discover_meta.py" "$SRC_DIR/scan_map.awk" | sha256sum | cut -c1-16)
+    srcs_key=$(cat "$SCRIPT_DIR/run.sh" "$SRC_DIR/tb_scan.sv" "$SRC_DIR/scan_discover.svh" "$SRC_DIR/discover_cells.py" "$SRC_DIR/discover_meta.py" "$SRC_DIR/scan_map.awk" | sha256sum | cut -c1-16)
     if [[ -s "$meta/forte_top.scandef" && -f "$meta/forte_top.scan_phase.txt" && "$(cat "$meta/done" 2>/dev/null)" == "$srcs_key" ]]; then
         echo "run.sh: discovery: reusing $meta (same netlist)"
         grep -E '^\[[0-9]+\] (A: |DISCOVER: )|^DISCOVER (PASS|FAIL)' "$meta/discover.log" | sed 's/^/  | /' || true
@@ -382,7 +399,7 @@ discover() {
         vcs_build "$meta" +nospecify +notimingcheck +define+SCAN_DISCOVER +define+SCAN_NO_HOOKUPS \
             > "$meta/build.out" 2>&1 || { tail -20 "$meta/compile.log" >&2; die "discovery: VCS build failed, see $meta/compile.log"; }
         COMPILE_ARGS=("${saved[@]}")
-        ( cd "$meta" && ./simv_scan -l discover.log > /dev/null 2>&1 ) || true
+        ( cd "$meta" && ./simv_scan -l discover.log "${RUN_ARGS[@]}" > /dev/null 2>&1 ) || true
         grep -E '^\[[0-9]+\] (A: |DISCOVER: )|^DISCOVER (PASS|FAIL)|ERROR #' "$meta/discover.log" | sed 's/^/  | /' || true
         grep -q '^DISCOVER PASS' "$meta/discover.log" || die "discovery failed: see $meta/discover.log"
         python3 "$SRC_DIR/discover_meta.py" scandef --probes "$meta/probes.tsv" \
@@ -494,7 +511,8 @@ if (( TIMING )); then
         cp "$SIM_DIR/compile.log" "$SIM_DIR/compile.full.log"
     fi
     if sdf_classify "$ann_log" "$SDF" "$mode"; then
-        ANN+=("complete: 0 errors; $SDFM_UH SDFCOM_UHICD (wires into forte_top output ports), $SDFM_IW SDFCOM_IWSBA (INTERCONNECT through an assign, still annotated)")
+        ANN+=("completed: 0 errors; $SDFM_UH SDFCOM_UHICD (wires into forte_top output ports), $SDFM_IW SDFCOM_IWSBA (INTERCONNECT through an assign, still annotated)")
+        (( SDFM_NS > 0 )) && ANN+=("WARNING: $SDFM_NS SDFCOM_NTCSIS tolerated; cache SRAM setup annotation incomplete -- not a sign-off run")
         (( SDFM_NN > 0 )) && ANN+=("$SDFM_NN SDFCOM_NIOD (negative IOPATH) IGNORED -- not a sign-off run")
     else
         ANN_FAIL=$SDFM_ERR

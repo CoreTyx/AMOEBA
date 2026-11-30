@@ -18,7 +18,9 @@ for arg in "$@"; do
         --corner) want=corner; RUN_OPTIONS+=("$arg") ;;
         --vm-paths) want=paths; RUN_OPTIONS+=("$arg") ;;
         --ignore-neg-delay) RUN_OPTIONS+=("$arg") ;;
-        *) echo "Usage: $0 [--unload-reset] [--timing [--corner min|typ|max] [--ignore-neg-delay]] [--vm-paths FILE]" >&2; exit 1 ;;
+        --ignore-scandef) RUN_OPTIONS+=("$arg") ;;
+        +FUNC_PERIOD_PS=*|+SCAN_PERIOD_PS=*|+SCAN_SI_PCT=*|+SCAN_SO_PCT=*|+FUNC_SETTLE_PS=*|+SCAN_SETTLE_PS=*|+FPGA_TCO_PS=*|+FPGA_SAMPLE_PS=*|+FPGA_SAMPLE_REF=*) RUN_OPTIONS+=("$arg") ;;
+        *) echo "Usage: $0 [--unload-reset] [--timing [--corner min|typ|max] [--ignore-neg-delay]] [--ignore-scandef] [--vm-paths FILE]" >&2; exit 1 ;;
     esac
 done
 if ((TIMING)); then
