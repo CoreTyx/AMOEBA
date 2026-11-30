@@ -5,53 +5,39 @@
 and [HANDOFF.md](HANDOFF.md) for the earlier handoff.
 
 These changes affect testbenches and runners. Processor RTL, scan selection,
-synthesis constraints and PnR scripts are unchanged. Discovery, phase S,
-the campaign and its 11-job regression already existed in the baseline.
+synthesis constraints and place-and-route (PnR) scripts are unchanged.
+The existing tests were retained; the changes below configure and repair their
+simulation paths.
 
-## Run status and next run
+## Terms and benches
 
-The full campaign was accidentally cancelled after:
+Design for test (DFT) connects selected register bits into **scan chains**.
+Each scan clock edge shifts a bit in at **SI (scan-in)** and a bit out at
+**SO (scan-out)**. A **capture** edge instead lets the selected registers take
+functional values. A **hold** pauses functional state updates while clocks
+continue running. A **scan session** holds the processor, reads the chains,
+reloads their saved contents and resumes execution.
 
-```text
-PASS 1 preflight: netlist and SDF found; 279 RECREM entries
-PASS 2 discover: 1299 cells on 8 chains, all resolved
-PASS 3 zero-delay full_tb: DFT TB PASS (partial coverage: 1 explicit skips)
-PASS 3 BREAK_SE control: failed as expected by the runner
-PASS 3 BREAK_MAP control: failed as expected by the runner
-```
+`full_tb` checks scan data and processor state on the mapped gate netlist.
+The **pin bench** runs programs through the external link interface; its hold
+tests compare paused execution with uninterrupted execution without shifting
+scan data. A **regression** is a collection of test runs with different checks.
+The **campaign** (`postpnr_dft.sh`) coordinates both benches and their regressions.
 
-The user restarted with `--from 4` and the output suffix `_from_4`:
-
-| Directory under `results/` | Status |
-|---|---|
-| `full_f100_si25/` | Stages 1–3 reported passing, with one explicit skip. |
-| `full_f100_si25_from_4/` | Continuation for timing and pin holds; completion not yet established. |
-
-Preserve both summaries. `--from 4` still checks discovery, skips stages 1/3,
-and restarts stage 4 from its beginning. It does not merge results or resume a
-partly completed simulation. Do not start a duplicate continuation.
-
-The 100 MHz stage-5 quick retry and SI60 quick campaign were also reported
-passing. Earlier 250 MHz runs had pipeline/ECC and SRAM timing violations.
-A 100 MHz pass does not qualify the 250 MHz synthesis/PnR target.
-
-From the VM's `synth/scripts/full_tb`, a **new full campaign** is:
-
-```bash
-module load Synopsys_x86-64
-./postpnr_dft.sh \
-  --vm-paths /groups/ece427-group4/dft_post_pnr/vm_paths.sh \
-  --ignore-scandef --ignore-neg-delay \
-  --func-period-ns 10 --scan-si-pct 25 --scan-so-pct 90 \
-  --out new_full_f100_si25
-```
-
-Keep `vm_paths.sh` beside the VM checkout. It supplies netlist/SDF paths,
-model arrays and `VCS_FLAGS`. Use one campaign per checkout: build directories
-are still shared. The warning exceptions below mean this command is **not
-complete timing signoff**, even if every test passes.
+A **zero-delay** run checks netlist logic without back-annotated physical delays.
+A **timing** run uses Standard Delay Format (**SDF**) to attach delays and timing
+limits to cell models. Static timing analysis (**STA**) separately checks path
+constraints without running programs. The synthesis design constraints (**SDC**)
+describe clocks and external timing requirements. **SRAM** is the on-chip memory
+whose model timing checks are discussed below.
 
 ## 1. Functional frequency, scan frequency and SI/SO
+
+The **functional clock** advances normal processor execution. The slower
+**scan clock** shifts the chains; the pin hold tests also use that slower rate
+while held. **SI launch** means when the bench changes its input bit; **SO
+sampling** means when it reads the output bit. Both percentages below are
+measured after a rising edge.
 
 The default functional clock is back to **10 ns / 100 MHz on both benches**.
 Scan/hold uses **1000 ns / 1 MHz**, including zero-delay runs. Clock changes
@@ -66,7 +52,9 @@ finish the current cycle before switching periods.
 SI/SO controls affect **full_tb only**. Pin hold tests slow the clock but do not
 shift or sample scan data. Moving SI/SO cannot be assumed to fix internal SRAM,
 pipeline or reset timing. Slowing the clock usually helps setup; same-edge hold
-races can remain.
+races can remain. A **setup violation** means data did not arrive early enough
+before its sampling edge. A **hold violation** means data changed too soon after
+that edge. This timing requirement differs from the processor's DFT hold mode.
 
 Direct `run.sh`/`regress.sh` controls and changed defaults:
 
@@ -86,6 +74,14 @@ was unchanged; each bench configures its instance. The timing ratios do not
 model tester jitter, board delays or all SDC input/output limits.
 
 ## 2. ScanDEF, discovery and mapping
+
+A **scanDEF** describes chain membership and order. **Discovery** determines
+that order by stimulating the simulated netlist and observing register outputs.
+The generated **mapping** associates each chain position with a register bit;
+**logical phase** records polarity needed to interpret its stored value.
+Together these generated files are called **metadata**. Cell outputs `Q` and
+`QN` are the stored value and its inverse. **PC scope** selects the program
+counter; **full scope** selects the broader configured register set.
 
 **New `--ignore-scandef`**, supported by `postpnr_dft.sh`, `run.sh` and
 `regress.sh`, bypasses configured and auto-detected scanDEF/logical-phase files
@@ -117,6 +113,12 @@ reports or enforce the expected total using `+define+EXPECTED_CELLS=N`.
 
 ## 3. VCS build alignment and SDF warnings
 
+**VCS** is the simulator/compiler. The **PDK** supplies process-specific cell
+models. An **annotation** applies
+an SDF delay or check to the matching model instance. An unmatched check can
+leave timing coverage incomplete even when the program finishes correctly.
+**Timing signoff** requires qualified timing coverage, not just passing tests.
+
 Full_tb now follows the pin gate build's model order: PDK-first, pads, SRAM,
 package/stubs/netlist/bench, then standard-cell libraries under `-v`. Overlapping
 model lists retain that ordering. `build.cmd`, exit status and complete compiler
@@ -130,6 +132,9 @@ the same timing checks.
 | `-assert svaext` | Matches assertion-language support. |
 | `+lint=TFIPC-L` | Matches pin-build port/interface lint settings. |
 | `+define+PIN_TB_GATE` | Selects gate-build conditional code consistently. |
+
+**RECREM** combines reset recovery/removal checks around a clock edge;
+**SETUPHOLD** combines data setup/hold checks.
 
 The existing timing flags remain `+neg_tchk -negdelay +sdfverbose
 +define+NTC +define+RECREM`; full_tb also uses `+define+SCAN_TIMING`.
@@ -166,29 +171,63 @@ New diagnostic `src/sdf_sram_report.py --sdf FILE [--sdf FILE ...]
 gzip is supported. Raw model counts include inactive preprocessor branches.
 It reports evidence without repairing SDF or proving compiled check coverage.
 
-## 4. Runner fixes, results and coverage
+## 4. What the tests check
+
+The campaign stages are:
+
+| Stage | What is checked |
+|---|---|
+| 1: preflight | Required netlist, SDF, models and tools are present. This does not prove complete annotation. |
+| 2: discovery | Chain order and polarity can be resolved, or valid cached metadata is available. |
+| 3: zero-delay | Scan transport, reset, capture and processor-state checks work without physical timing effects. Deliberately broken scan-enable (`BREAK_SE`) and mapping (`BREAK_MAP`) builds must fail, checking that the bench detects faults. |
+| 4: timing | Run the scan-session test and 11-job regression at each selected SDF entry. `min`/`max` select delay triplets, not different process/voltage/temperature libraries. Runtime timing violations fail. |
+| 5: pin holds | Compare program completion and ordered external-link traffic with/without holds, including interrupt (IRQ) tests in full mode. No scan shifting occurs here. |
+
+Full_tb labels its checks with letters:
+
+- **A/M/B:** chain length/polarity and transport; register mapping; reset baseline.
+- **C/D:** random scan round trips; load baseline, apply one capture edge and
+  compare the resulting mapped state.
+- **E/P:** program-counter patterns; selected register patterns, error-correcting
+  code (ECC) values and coherent copies of privilege state.
+- **H/F:** injected ECC/privilege faults and expected repair/fault flags; recovery
+  after resetting deliberately altered state.
+- **R/I:** randomized patterns/faults (1000 iterations, hence **R1000**); short
+  instruction sequences with selected state checks (64 sequences, hence **I64**).
+- **S:** compare uninterrupted programs with hold → scan-out → restore → resume.
+  Defaults are eight workloads and 40 cases total. This checks useful execution
+  across a scan session, beyond bit transport alone.
+
+The **11-job regression** repeats baseline five times, then runs PC load-only,
+baseline capture, PC capture, registers, fault injection, reset recovery, the
+full suite, R1000, I64 and S. Some coverage intentionally repeats.
+
+**SI60** means `--scan-si-pct 60`: the same scan tests with a later input launch,
+not a separate test algorithm. **Quick mode** reduces stage 3 to A/M/B/C, stage 4
+to one S workload per corner, and stage 5 to basic-arithmetic hold cases. It skips
+negative controls, the 11-job regression and IRQ tests.
+
+Conventional reset-protected readout shifts captured values out while holding
+reset and is destructive. S instead restores the saved chain contents without
+reset during the session before resuming. Pin holds cannot replace that check.
+
+## 5. Runner fixes and output organization
 
 - **New `--out NAME`:** names `results/NAME/` and `results/NAME.tgz`, refusing
   existing names. Child regression directories retain their own names. The
   archive contains the campaign directory, not every underlying raw log.
 - **Expanded `--help`:** documents stages, defaults and examples without running
-  tests. Existing `--quick` skips the 11-job regression, negative controls and
-  IRQ test; it is a setup check, not a full replacement.
+  tests. The reduced coverage of `--quick` is described above.
 - **Stage-5 isolation:** each invocation/corner gets separate simulation run
   directories. This fixes collisions that produced `rm: ... Directory not
   empty`, followed by `FileNotFoundError: .../pin_trace.log`. That held run
   never simulated. Shared build directories still prohibit concurrent campaigns.
-- **Pin compile fix:** TM/SE declarations now precede the clock driver, fixing
+- **Pin compile fix:** test-mode (`test_mode`) and scan-enable (`scan_en`)
+  declarations now precede the clock driver, fixing
   `Error-[IND] Identifier not declared` for `test_mode` and `scan_en`.
 - **Watchdog fix:** the inspected old zero-delay log reached R647/1000 with zero
   preceding errors at exactly one second. Raising the budget addressed test
   runtime, not a demonstrated DUT deadlock.
-
-Full mode retains zero-delay phases/negative controls, per-corner timing S and
-11-job regressions, then program/IRQ holds. Defaults include R1000, I64 and
-8 S workloads/40 cases. Phase S unloads/restores without reset during the
-session and resumes execution. Pin tests verify hold/resume without shifting.
-Conventional reset-protected readout is destructive and is a different test.
 
 Major files: `run.sh`, `postpnr_dft.sh`, `regress.sh`, `src/tb_scan.sv`,
 `src/discover_cells.py`, `src/scan_map.awk`, new `src/sdf_sram_report.py`, and
@@ -197,7 +236,50 @@ Paths without `hvl/` are relative to `synth/scripts/full_tb/`.
 
 Focused public-fixture checks passed for clock transitions, timing/argument
 forwarding, model ordering, warning classification and SRAM reports. These are
-harness checks; mapped-netlist evidence comes from the VM runs above.
+harness checks; mapped-netlist evidence comes from the VM runs below.
+
+## 6. Results and how to continue
+
+The full campaign was accidentally cancelled after:
+
+```text
+PASS 1 preflight: netlist and SDF found; 279 RECREM entries
+PASS 2 discover: 1299 cells on 8 chains, all resolved
+PASS 3 zero-delay full_tb: DFT TB PASS (partial coverage: 1 explicit skips)
+PASS 3 BREAK_SE control: failed as expected by the runner
+PASS 3 BREAK_MAP control: failed as expected by the runner
+```
+
+Sid restarted with `--from 4` and the output suffix `_from_4`:
+
+| Directory under `results/` | Status |
+|---|---|
+| `full_f100_si25/` | Stages 1–3 reported passing, with one explicit skip. |
+| `full_f100_si25_from_4/` | Continuation for timing and pin holds; completion not yet established. |
+
+Preserve both summaries. `--from 4` still checks discovery, skips stages 1/3,
+and restarts stage 4 from its beginning. It does not merge results or resume a
+partly completed simulation. Do not start a duplicate continuation.
+
+The 100 MHz stage-5 quick retry and SI60 quick campaign were also reported
+passing. Earlier 250 MHz runs had pipeline/ECC and SRAM timing violations.
+A 100 MHz pass does not qualify the 250 MHz synthesis/PnR target.
+
+From the VM's `synth/scripts/full_tb`, a **new full campaign** is:
+
+```bash
+module load Synopsys_x86-64
+./postpnr_dft.sh \
+  --vm-paths /groups/ece427-group4/dft_post_pnr/vm_paths.sh \
+  --ignore-scandef --ignore-neg-delay \
+  --func-period-ns 10 --scan-si-pct 25 --scan-so-pct 90 \
+  --out new_full_f100_si25
+```
+
+Keep `vm_paths.sh` beside the VM checkout. It supplies netlist/SDF paths,
+model arrays and `VCS_FLAGS`. Use one campaign per checkout: build directories
+are still shared. The warning exceptions below mean this command is **not
+complete timing signoff**, even if every test passes.
 
 ## TODOs
 
@@ -217,7 +299,8 @@ harness checks; mapped-netlist evidence comes from the VM runs above.
 5. **Extend coverage after qualification.** Actual scan/restore across timer/IRQ
    boundaries, asynchronous events, MMU/atomics and Linux with independent
    instruction-retirement checking remain open. Existing IRQ tests are hold-only;
-   I/S are not independent ISA oracles or exhaustive ATPG.
+   I/S do not independently verify every instruction result or provide exhaustive
+   manufacturing-fault coverage.
 
 Preserve timing `sim.log`, `compile.full.log`, `build.cmd`, `timing_summary.log`,
 regression `summary.tsv`/job logs, and the stage-5 directory named in `holds.log`.
